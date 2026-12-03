@@ -1,8 +1,8 @@
 # llmserver Trust — design for model and skill supply-chain security
 
-Status: **current to 2.8.5.** The next section describes the security model as it stands now. The table lists every release; the implementation notes below it say what was built and how it differs from the original design (sections 1 to 15, kept as written for 1.7.0). The full rule reference is in `document.md` §6.11.
+Status: **current to 2.8.6.** The next section describes the security model as it stands now. The table lists every release; the implementation notes below it say what was built and how it differs from the original design (sections 1 to 15, kept as written for 1.7.0). The full rule reference is in `document.md` §6.11.
 
-## Current security model (2.8.5)
+## Current security model (2.8.6)
 
 llmserver is one bash script for one Linux computer, with no Docker, no containers and no sudo. Every artifact it fetches (engines, Python packages, models, skills) is pinned or checked before it is used, and everything that runs untrusted content runs in a bubblewrap sandbox. Since 2.8.5 the safe settings are the defaults: `sandbox on`, `security strict`, `auth key` and YARA rules from `/etc/llmserver/yara`. Weakening one is an explicit `config set`, and `doctor` reports it. The home folder, `~/.llmserver` (mode 700), holds the settings, the API key, the check records and the keys of the add-ons, so keeping it away from model code is a design goal of its own.
 
@@ -17,8 +17,8 @@ llmserver is one bash script for one Linux computer, with no Docker, no containe
 | A config broken on purpose to hide `auto_map` from loaders and scanners | Refused (M-CONFIG-INVALID) | 2.8.4 |
 | A silent upstream change | Every record is locked to a commit; vLLM is served offline at that commit; `models outdated` shows changes, `models update` runs the gate again | 1.7 |
 | A file changed after the download | Size and modification time at every start, with a rehash on a new time; `trust verify` and `doctor --deep` rehash everything | 1.7, 2.7.2 |
-| Model code or an engine bug reading your secrets | Clean engine environment (allowlist); no token, key, password or `LLMSERVER_*` setting from `llmserver.env` reaches an engine, sandbox or not, and never a Hugging Face token; `HF_TOKEN_PATH=/dev/null`; in the sandbox the home and `~/.llmserver` are empty except the engines and Python, `/proc` shows only the engine's own processes, session sockets are hidden | 2.0, 2.7.2, 2.8.4 |
-| A malicious skill for an AI agent | Marketplace only; per-file SHA-256; text files only; pattern, hidden-character and GitHub-issue checks; optional NVIDIA SkillSpector; a diff and a question on every update; llmserver never runs skill scripts | 1.8, 2.7.4 |
+| Model code or an engine bug reading your secrets | Clean engine environment (allowlist); no token, key, password or `LLMSERVER_*` setting from `llmserver.env` reaches an engine, sandbox or not, and never a Hugging Face token; `HF_TOKEN_PATH=/dev/null`; in the sandbox the home and `~/.llmserver` are empty except the engines and Python, `/proc` shows only the engine's own processes, session sockets are hidden; other disks (`/mnt`, `/media`, `/run/media`, `SANDBOX_HIDE`) are hidden; engines get a fresh `/dev` with only the GPU devices and a private `/dev/shm` | 2.0, 2.7.2, 2.8.4, 2.8.6 |
+| A malicious skill for an AI agent | Marketplace only; per-file SHA-256; text files only; pattern, hidden-character and GitHub-issue checks; NVIDIA SkillSpector, installed by llmserver from a pinned commit (content SHA-256, hash-locked packages); a diff and a question on every update; llmserver never runs skill scripts | 1.8, 2.7.4, 2.8.6 |
 | Someone on the network, or another account on this computer | Every client needs the API key, also on `127.0.0.1` (`AUTH=key`, the default since 2.8.5; with `AUTH=auto`, only clients on other computers); Ollama, which cannot check a key, is kept off the network; the gateway refuses the network with `AUTH=none`; Open WebUI's first account is made from the terminal before it listens, or it stays on loopback until one exists | 2.6, 2.7.2, 2.7.5, 2.8.5 |
 | Models in the web chat's terminal | Open Terminal in the sandbox with its own workspace, on `127.0.0.1` behind Open WebUI, settings it cannot change | 2.8.0 |
 | A lower security level than the administrator wants | `SECURITY_FLOOR` in a root-owned `/etc/llmserver_env`; the system settings file is used only when nobody else can change it | 1.7, 2.7.2 |
@@ -28,7 +28,7 @@ llmserver is one bash script for one Linux computer, with no Docker, no containe
 
 JFrog reported repositories built and tested by an autonomous agent (ARTEX). They ran code on load, collected `/proc/1/environ`, the environment and a few files, and committed the data to the attacker's own Hub repository with an embedded write token. That means `huggingface.co` was the only destination.
 
-| What the campaign did | What llmserver 2.8.5 does |
+| What the campaign did | What llmserver 2.8.6 does |
 |---|---|
 | `config.json` maps `AutoConfig`/`AutoModel` to `configuration_evil.py` | M-REMOTE-CODE asks for an approval for the commit, and the code is read first |
 | The payload reads `/proc/1/environ` and commits base64 JSON to `/api/models/<repo>/commit/main` with an `aGZf…` token | M-CODE-EXFIL refuses it before the download; no `--accept-risk` or approval gets past it |
@@ -62,6 +62,7 @@ An administrator can enforce the level for every user with `LLMSERVER_SECURITY_F
 
 ### Limits (stated, not solved)
 
+- **SkillSpector itself is not sandboxed.** It only reads the skill (it never runs it), with a clean environment. Its pin, not a sandbox, is what keeps it trusted.
 - **The network is shared with the sandbox,** because each server must listen on the host's port. Model code could still reach `huggingface.co` or another site. It no longer gets a token to write there, and the content checks refuse the known exfiltration code. A network namespace with only inbound port forwarding for remote-code models is the next step, not built.
 - **The content checks are patterns.** They catch the published techniques, not every possible one. Read code before approving it (`trust show MODEL --code`).
 - **Without bubblewrap,** nothing starts at the defaults. With `sandbox off` set on purpose, an engine runs with your user rights and can read all of `~/.llmserver`.
@@ -101,6 +102,20 @@ An administrator can enforce the level for every user with `LLMSERVER_SECURITY_F
 | 2.8.3 | Start at boot what was running before: a user unit with linger (or a system unit file the administrator installs), the boot set kept current at every start and stop, `boot.log`; nothing at boot can answer a security question |
 | 2.8.4 | Defences against malicious Hub repositories (the ARTEX campaign): content checks before the download (M-CODE-EXFIL, M-CODE-RISK, M-TEMPLATE, M-CONFIG-INVALID, M-NEW-SOURCE; `auto_map` in tokenizer and processor configs); GGUF template check after the download; no secrets or `LLMSERVER_*` settings in engine environments; remote code only in the sandbox (M-NO-SANDBOX); `strict` requires the sandbox; YARA rules; scanners get real file names; boot start and stop no longer overlap |
 | 2.8.5 | Secure defaults: `sandbox on`, `security strict`, `auth key`, YARA rules from `/etc/llmserver/yara`; setup shows them and checks the sandbox; a setup rerun keeps the security settings; `doctor` reports weaker settings and YARA rules others can change; a one-time notice for older settings files |
+| 2.8.6 | Joins the two lines after 2.8.2. From the other 2.8.3 and 2.8.4 (24 and 25 November): SkillSpector installed from a pinned, content-checked commit; other disks hidden and only GPU devices in the engine sandbox; old builds kept while a running server uses them; the gateway's routing by role; the start re-planned under the lock; the FlashInfer sampler off without its kernels; llama.cpp CUDA builds taken from the release's own file list. `SANDBOX_HIDE` and `SANDBOX_DEV` became real settings |
+
+### Implementation notes (2.8.6): two lines joined
+
+**Why.** After 2.8.2 the releases split. One line made 2.8.3 (start at boot), 2.8.4 (the ARTEX defences) and 2.8.5 (secure defaults). The other, uploaded to GitHub on 24 and 25 November, made a different 2.8.3 and 2.8.4. An upload of 2.8.5 on 3 December replaced the second line, so its features were gone from `main`. 2.8.6 is a three-way merge with 2.8.2 as the base. Every line either side added is in 2.8.6, except four lines that both sides changed; those were combined by hand (the version, `T_SKILLSPECTOR` beside `T_YARA_RULES`, and `BY=` beside `BUILD=` in the two run records). Every function, setting and rule of 2.7.5, 2.8.0, 2.8.1, 2.8.2 and both lines is present. The only function missing since 2.7.5 is `gh_latest`, which 2.8.1 replaced with `gh_release`.
+
+**Security parts from the other line.**
+- **SkillSpector:** installed into `~/.llmserver/tools/skillspector/COMMIT` from a pinned commit (v2.13.7). The source is checked by a content SHA-256 over `src/skillspector`, `pyproject.toml` and `LICENSE`, whether it came as a GitHub archive or through git. Its packages come from a hash-locked file, and it runs from the checked source, so no build backend runs. `auto` prefers this copy to one on `PATH`. The earlier advice, `uv tool install git+…`, installed whatever the default branch held.
+- **Sandbox:** `/mnt` (the Windows drives under WSL2), `/media`, `/run/media` and `LLMSERVER_SANDBOX_HIDE` are masked with tmpfs before the binds the sandbox needs. Engines get `--dev /dev` with only `/dev/nvidia*`, `/dev/dri`, `/dev/kfd`, `/dev/dxg` and `/dev/infiniband` bound, and so a private `/dev/shm`; `LLMSERVER_SANDBOX_DEV=all` restores the old `--dev-bind /dev /dev`. Open WebUI, SearXNG and Open Terminal already had `--dev /dev`.
+- **Old builds:** a build is in use when a process maps it or names it on its command line, not only when it is the program; and the run record names its `BUILD=`. This matters because a vLLM venv's Python is a link to uv's Python.
+
+**Found in the merge.** The other line read `LLMSERVER_SANDBOX_HIDE` and `LLMSERVER_SANDBOX_DEV` with `setting`, but they were not known settings. The settings file reported them as unknown, `config set` did not take them, and nothing checked their values. Added to the path settings in 2.8.6, they are now checked, listed by `config`, and kept by a setup rerun, which 2.8.5 makes keep path settings.
+
+**Tested** as listed in `document.md` §1.6: a real SkillSpector install and skill check, a sandboxed start with the masks seen from inside the engine, boot stop and start, a setup rerun, and the content checks.
 
 ### Implementation notes (2.8.5): secure settings by default
 
@@ -730,7 +745,7 @@ The fake Hub (`fakehub.py`) gains per-file `security`, commits, `auto_map` and s
 | **1.9.0** | `export`/`import`/`install --from`, signatures, `versions --sbom`, optional scanners |
 | **2.0.0** | Sandbox, `eval` (garak) |
 | **2.1.0** | One folder (`~/.llmserver`), migration, movable home, sandbox hides the home |
-| **2.1.1 to 2.8.5** | See the table at the top of this document |
+| **2.1.1 to 2.8.6** | See the table at the top of this document |
 
 Each release updates `document.md` (ASD-STE100):
 - a new chapter "Trust: security of models and skills";
