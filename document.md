@@ -1,4 +1,4 @@
-# llmserver 2.8.4 — Operator manual
+# llmserver 2.8.5 — Operator manual
 
 This manual uses ASD-STE100 Simplified Technical English. Instructions are short and in the active voice, and there is one action in each step.
 
@@ -60,7 +60,7 @@ The home folder (mode 700) contains all llmserver files. Some commands also writ
 | Command | Writes |
 |---|---|
 | `skills add` | Links in `~/.agents/skills` and `~/.claude/skills` |
-| `autostart on` | systemd user services in `~/.config/systemd/user` |
+| `autostart on` | systemd user services in `~/.config/systemd/user`. `autostart on boot` also turns on linger for your account |
 | `hf --link` | `~/.local/bin/hf` |
 | `backup` | The backup file that you name |
 | `models share on` | A marked block of two lines in `~/.profile` (and `~/.bash_profile`, `~/.bash_login` or `~/.zshenv`). `models share off` and `uninstall` remove it |
@@ -88,6 +88,7 @@ From the operating system, llmserver needs only the GPU kernel driver. The Vulka
 - llmserver records a checksum of each engine after installation. Then it can find changes to the engine later.
 - If you set a different version of llama.cpp or Ollama (see [3.38](#338-choose-the-versions)), llmserver gets the SHA-256 checksums of that release from GitHub one time and keeps them in `pins.local`. It does not install a release that has no checksums.
 - Before llmserver downloads a model, it reads the Hugging Face scan results of each file. It downloads only the files that the engine needs, at a fixed commit, and does a check of each file. See [4](#4-control-the-security-of-models-and-skills).
+- The default settings are the safe settings: the engines operate only in a sandbox (`LLMSERVER_SANDBOX=on`), each model needs an approval (`LLMSERVER_SECURITY=strict`), each client needs the API key (`LLMSERVER_AUTH=key`), and the YARA rules in `/etc/llmserver/yara` examine the downloaded code (`LLMSERVER_YARA_RULES`). See [4.21](#421-the-default-security-settings).
 
 ### 1.5 Notices in this manual
 
@@ -129,28 +130,11 @@ The version settings of 2.8.1 were tested in a test home: `config set`, `get`, `
 
 The changes of 2.8.2 were tested with the real runtime and the real PyPI: `versions --latest` (text and JSON) found the newest vLLM, Open WebUI and Open Terminal, and showed `?` with the reason for the GitHub components, because the GitHub API was not available on the test network. The GitHub part was tested with a simulated GitHub: a newer llama.cpp release, an Ollama release without checksums, an engine from `PATH`, an Open WebUI that is not the version in its setting, and a computer without a GPU for vLLM. `upgrade --latest -n` was tested with the real PyPI and a simulated GitHub: it showed the new versions in the plan, did not install the runtime and did not write `pins.local`.
 
-The changes of 2.8.3 were tested on Ubuntu 26.04 (bash 5.3, Python 3.14, bubblewrap, two NVIDIA GPUs), each time with the functions taken from the script itself, and the 2.8.2 script for comparison:
+The start at boot of 2.8.3 was tested with the real runtime, a real llama.cpp and a real model (Qwen2.5-0.5B-Instruct, Q4_K_M, on the CPU): the boot set after a start and a stop of a model and of the gateway, a model that a service started (not in the set), a simulated power failure (`kill -9` of the model and the gateway), then `boot start` without a terminal (the model and the gateway started, and the model answered; a model that does not exist was refused and written to `boot.log`), `boot stop` (all stopped, the boot set kept), and `boot stop` during an uninstall (no action). `autostart on|off boot` was tested with simulated `systemctl` and `loginctl` (linger refused and permitted), and both unit files passed `systemd-analyze verify`. A real boot with systemd was not tested.
 
-- The gateway ran against three simulated servers: a chat model, an embedding server and a reranker. 2.8.3 passed 9 of 9 checks. 2.8.2 failed 3: it sent chat and completion requests to the embedding server, and a request without a model name failed.
-- Old builds: 2.8.2 deleted a build that a running process used through a library or its command line, as in the reported problem. 2.8.3 kept it, also through `BUILD=` in a live record, and still removed a build that nothing used.
-- The sandbox: `/mnt` and `LLMSERVER_SANDBOX_HIDE` folders were hidden; a folder bound again after the mask was visible; disks and input devices were not visible; `/dev/shm` was private; both GPUs were visible (`nvidia-smi` in the sandbox); `LLMSERVER_SANDBOX_DEV=all` restored all of `/dev`.
-- The plan under the start lock was tested with simulated plans: no change, a port taken meanwhile, an eviction that was not approved (refused), an approved eviction, `evict lru`, `--offload` and a full `MAX_MODELS`.
-- The SearXNG content hash is the same as in 2.8.2. The SkillSpector archive from GitHub matches the pinned content hash, and the folder check of the installer accepts its layout.
-- `install skillspector --yes` was run in a new test home with the real GitHub and PyPI: it installed the runtime and SkillSpector 2.13.7 (232 MB, 75 packages in the lock file, with hashes). `--version`, `versions` and `doctor` showed it, and a second `install` changed nothing. With the options that llmserver uses (`--no-llm`), it rated a harmless test skill `SAFE` and a skill with a download-and-run command, a read of `~/.ssh` and an injected instruction `DO_NOT_INSTALL` (score 71, 4 findings).
+The security checks of 2.8.4 were tested with repositories made like the malicious repositories of the ARTEX campaign that JFrog reported in November 2026: code that reads `/proc/1/environ`, holds a Hugging Face token in base64 and sends data to the Hub; a chat template that tries to leave the template sandbox; a repository without weights; a `config.json` that is not valid JSON; and a tokenizer that loads code through `auto_map`. llmserver refused each one with the correct rule, and `--accept-risk` and `trust approve --remote-code` did not get past `M-CODE-EXFIL`. To find false alarms, the checks read the code of 11 known repositories with their own code and the chat templates of 16 known chat models and 9 GGUF repositories: no refusal (`M-CODE-EXFIL`, `M-TEMPLATE`, `M-CONFIG-INVALID`) came from them. A real llama.cpp model was downloaded, checked and started in the sandbox with YARA rules. In the engine process, the tokens and passwords from `llmserver.env` were not present, with and without the sandbox, and in the sandbox the settings, the records and the Hugging Face token file were not visible. Remote code in vLLM without the sandbox was tested with a simulated start only, because vLLM needs a GPU.
 
-- `skills check` with the real Hugging Face skills marketplace and the installed SkillSpector: `hf-mem` passed (`SAFE`), and `huggingface-gradio` was refused (an open security issue, `CAUTION`, 75% coverage). The LLM review ran on Qwen3-0.6B (llama.cpp, CPU, in the sandbox) through the gateway: 10 requests, no error. A model this small gives poor reviews (it rated `hf-mem` `DO_NOT_INSTALL`); use a capable model for `skills_review`.
-- vLLM 0.32.0 served Qwen3-0.6B on an RTX A4000 in the sandbox with only the GPU devices, and answered correctly. Its processes have no program inside the build (the venv's Python is a link to uv's Python), as in the reported problem, but `/proc/PID/maps` shows the build. Two upgrades while it ran kept its build ("kept the old vllm build 0.32.0-cuda: a running server still uses it") and it kept answering; after the stop, the next upgrade removed it.
-- ShellCheck 0.11.0 found no errors or warnings, and the same 3 style notes as in 2.8.2.
-
-- vLLM without FlashInfer's kernels: when its precompiled FlashInfer kernels did not install (`KERNELS=none` in the build) and `nvcc` or `ninja` is missing, vLLM 0.32.0 did not start in 2.8.2, with or without the sandbox (`FileNotFoundError: 'ninja'` in its sampler warm-up). This was reproduced on the test computer. 2.8.3 then starts vLLM with `VLLM_USE_FLASHINFER_SAMPLER=0` and says so; vLLM started and answered correctly. A `VLLM_USE_FLASHINFER_SAMPLER` that you set yourself is used as it is. A build with the kernels is not changed.
-
-These were not tested: WSL2 (`/dev/dxg`, `/mnt/c`) and AMD GPUs.
-
-The changes of 2.8.4 were tested on the same computer, with the real GitHub and Hugging Face:
-
-- llama.cpp now ships CUDA 13.5 and 12.8 builds, not 13.4. 2.8.3 refused `LLMSERVER_LLAMA_VERSION=b12728` ("no SHA-256 digest for ...cuda-13.4..."). 2.8.4 takes the CUDA build from the release's own file list: b12728 installed as its `cuda-13.5` build and ran. The built-in pin b11798 still uses its `cuda-13.4` build. `LLMSERVER_LLAMA_BUILD` takes `cuda-12` or `cuda-13`; the old values `cuda-12.8` and `cuda-13.4` still work and mean the newest build of that CUDA version.
-- GitHub's "latest" label for llama.cpp sits on `v1.0.0`, a release with only a text file, and its builds are marked as pre-releases. 2.8.3 refused `upgrade llama --latest`. 2.8.4 takes the newest `bNNNNN` release with checksums: `versions --latest` showed b12728, and `upgrade llama --latest` installed it.
-- A GGUF quant such as `Q4_K_M` also matches unsloth's `UD-Q4_K_M` in the memory check, as it already did in the download. 2.8.3 skipped the memory check for `unsloth/Inkling-2-Mini-GGUF`; 2.8.4 estimated 18.3 GB at 16384 tokens over the two GPUs (27.9 GB).
+The default settings of 2.8.5 were tested with the real runtime, a real llama.cpp and a real model (Qwen2.5-0.5B-Instruct, Q2_K, on the CPU): a new home without a settings file (`config list` and `doctor` showed `on`, `strict`, `key` and the YARA folder), a home from 2.8.4 without `SANDBOX` and `SECURITY` in the settings file (the notice showed one time; the model checked before was refused until `trust approve`, then started in the sandbox; a request on `127.0.0.1` without the key got 401, and with the key 200), and a computer without bubblewrap (the start, `doctor` and the setup showed the install command). The YARA folder was tested empty, with a rule, writable by other users (`doctor` warned), with `off` and with a path that does not exist (refused). A second setup kept `security standard`, `trust_signers` and `yara_rules` from `config set`.
 
 The vLLM installation method was tested on a small package only. GPU operation was tested with simulated GPUs only. Before your first real start, use `llmserver check`, `llmserver capacity` and `--dry-run`.
 
@@ -167,7 +151,8 @@ Make sure that the computer agrees with these requirements:
 | Operating system | Linux, x86-64 or ARM64. WSL2 and containers are also applicable. Other systems are not applicable |
 | Shell | bash 4.4 or newer |
 | Programs | curl, tar, gzip, GNU coreutils, findutils, grep, sed and awk |
-| Recommended programs | `ss` or `lsof`, `flock`, `setsid`, `timeout`. `numactl` or `taskset` for NUMA computers. `pgrep` for `doctor` |
+| Sandbox | `bubblewrap` (`bwrap`). The default settings need it: without it, no engine starts (see [4.17](#417-isolate-the-engines)) |
+| Recommended programs | `yara`, `ss` or `lsof`, `flock`, `setsid`, `timeout`. `numactl` or `taskset` for NUMA computers. `pgrep` for `doctor` |
 | C library | glibc 2.35 or newer. glibc 2.39 or newer for the CUDA builds of llama.cpp and for vLLM on AMD |
 | GPU driver | NVIDIA: the NVIDIA driver with `nvidia-smi`. AMD: the `amdgpu` kernel driver. vLLM and Ollama on AMD also need `amdkfd` |
 | Disk | About 200 MB for the runtime, 25 to 800 MB for llama.cpp, 1.5 to 2.6 GB for Ollama, 10.5 to 14 GB for vLLM (NVIDIA includes 1.5 GB of FlashInfer kernels). Add the size of each model plus 10% |
@@ -205,7 +190,7 @@ Make sure that the computer agrees with these requirements:
    llmserver --version
    ```
 
-   Result: The command shows `llmserver 2.8.4`.
+   Result: The command shows `llmserver 2.8.5`.
 
 ### 2.3 Do the setup
 
@@ -230,6 +215,7 @@ Make sure that the computer agrees with these requirements:
    | Context | The context size of each model in tokens. The default is 32768 |
    | Most models at once | `0` for as many models as the GPUs can hold. `1` for one model at a time |
    | Eviction | What to do when a new model does not fit. See [3.8](#38-decide-what-to-do-when-the-gpus-are-full) |
+   | Sandbox | Only if bubblewrap does not operate. Type `1` to keep the sandbox (no engine starts until it operates), or `2` to operate without it (`sandbox off`, `security standard`) |
    | Model | One model name on each line. Push Enter on an empty line to continue |
 
 3. Read the installation plan. The plan shows each component and its size.
@@ -238,7 +224,9 @@ Make sure that the computer agrees with these requirements:
 
    Result: llmserver installs the components into the llmserver home. The setup writes the settings file `~/.llmserver/llmserver.env` and the menu `~/.llmserver/config/models`.
 
-> **NOTE:** You can do the setup again at any time. The setup does not delete your menu. It keeps your engine variables in `~/.llmserver/llmserver.env`.
+> **NOTE:** Before the installation plan, the setup shows the security settings: `sandbox`, `security`, `auth` and the YARA rules. See [4.21](#421-the-default-security-settings).
+
+> **NOTE:** You can do the setup again at any time. The setup does not delete your menu. It keeps your engine variables, your security settings and the paths that you set (for example `LLMSERVER_YARA_RULES`) in `~/.llmserver/llmserver.env`.
 
 > **NOTE:** At the end, the setup asks if it must install Open WebUI, a web chat for people on your network, who can use it, and if it must also search the web. See [3.30](#330-give-people-on-the-network-a-web-chat-open-webui). Open WebUI comes with a terminal for the models (see [3.37](#337-let-the-models-use-a-terminal-open-terminal)).
 
@@ -252,15 +240,23 @@ Make sure that the computer agrees with these requirements:
 
    Result: The command shows a verdict (see [6.6](#66-verdicts)).
 
-2. Start the model:
+2. Approve the model:
+
+   ```bash
+   llmserver trust approve llama:ORG/REPO-GGUF:QUANT
+   ```
+
+   Result: llmserver does the security checks, downloads the model, shows the findings and writes an approved record. The `strict` level (the default) needs this approval one time for each commit.
+
+3. Start the model:
 
    ```bash
    llmserver llama:ORG/REPO-GGUF:QUANT
    ```
 
-   Result: llmserver downloads the model, starts it and shows `ready` with the address.
+   Result: llmserver starts the model in the sandbox and shows `ready` with the address.
 
-3. Make sure that the model operates:
+4. Make sure that the model operates:
 
    ```bash
    llmserver ps
@@ -611,13 +607,15 @@ ollama:NAME:TAG              OLLAMA_NUM_PARALLEL=2
 
    Result: llmserver does a check of the value before it saves it. If the value is not correct, llmserver saves nothing and tells you why. If the name is not correct, llmserver shows the nearest name.
 
-3. Set an engine variable in capitals, for example a token for gated models:
+3. Set an engine variable in capitals, for example a variable for the GPU:
 
    ```bash
-   llmserver config set HF_TOKEN hf_...
+   llmserver config set OMP_NUM_THREADS 8
    ```
 
    Result: llmserver gives the variable to every engine that it starts. `llmserver config` shows only the start of a token, key, secret or password.
+
+   > **NOTE:** llmserver uses a token for gated models (`llmserver config set HF_TOKEN hf_...`) for its own downloads. It does not give a token, a key or a password from `llmserver.env` to an engine (see [4.17](#417-isolate-the-engines)).
 
 4. To go back to the default value, remove the setting:
 
@@ -737,7 +735,7 @@ ollama:NAME:TAG              OLLAMA_NUM_PARALLEL=2
 
 > **CAUTION:** The API key does not encrypt the traffic. On a network that is not trusted, use a TLS proxy.
 
-> **CAUTION:** With `LLMSERVER_AUTH=auto` (the default), a model on `127.0.0.1` does not need the key. Other users who can log in to this computer can then use your models. On a shared computer, type `llmserver config set auth key` and start the models again with `--restart`. Then each client needs the key, also on this computer. `llmserver doctor` tells you when other accounts can log in. Ollama cannot check a key: on a shared computer, use llama.cpp or vLLM.
+> **CAUTION:** With `LLMSERVER_AUTH=key` (the default), each client needs the key, also on this computer. With `LLMSERVER_AUTH=auto`, a model on `127.0.0.1` does not need the key, and other users who can log in to this computer can then use your models. `llmserver doctor` tells you when other accounts can log in. Ollama cannot check a key: on a shared computer, use llama.cpp or vLLM.
 
 ### 3.17 Operate llmserver in a container
 
@@ -913,6 +911,8 @@ If you downloaded the llama.cpp or Ollama release file yourself (for example, on
 
 > **NOTE:** This needs systemd. The service file was tested with a simulated `systemctl` only.
 
+> **NOTE:** To start at boot everything that was running before (models, the gateway and Open WebUI) with one unit, and to get a `boot.log`, see [3.39](#339-start-at-boot-what-was-running-before).
+
 ### 3.23 Use llmserver from other programs
 
 1. Add `--json` to an inspection command:
@@ -1010,20 +1010,12 @@ There are two types of skills:
 
 #### Use NVIDIA SkillSpector for deeper checks
 
-SkillSpector is a security scanner for agent skills from NVIDIA (Apache-2.0). It finds more than the checks of llmserver: 71 patterns in 17 categories, an analysis of the code and of the data flow, YARA signatures, and known vulnerabilities in the dependencies of a skill. It never runs the skill.
+SkillSpector is a security scanner for agent skills from NVIDIA (Apache-2.0). It finds more than the checks of llmserver: 71 patterns in 17 categories, an analysis of the code and of the data flow, YARA signatures, and known vulnerabilities in the dependencies of a skill. It never runs the skill. llmserver does not install it, but it uses it for each marketplace skill when it is installed.
 
-SkillSpector is part of the llmserver installation. `setup` and `install all` install it, and the first check of a marketplace skill installs it when it is missing (with `LLMSERVER_AUTO_INSTALL=on`). llmserver installs it with uv:
-
-- the source of the pinned commit (v2.13.7, `c323ad4c43e3`), from GitHub as an archive or with `git`. It is not on PyPI. The source must match a pinned content SHA-256 (over `src/skillspector`, `pyproject.toml` and `LICENSE`), or nothing is installed;
-- its packages from a lock file with hashes (`~/.llmserver/locks/skillspector-*.txt`), with Python 3.12, in its own venv;
-- the program runs from the checked source. It is never built, so no build backend runs.
-
-It goes into `~/.llmserver/tools/skillspector/COMMIT`. `llmserver versions` lists it, `upgrade` keeps it at the pinned commit (like SearXNG), and the SBOM lists it.
-
-1. Install SkillSpector (`setup` already did this, unless `skillspector` is `off`):
+1. Install SkillSpector:
 
    ```bash
-   llmserver install skillspector
+   uv tool install git+https://github.com/NVIDIA/skillspector.git
    ```
 
 2. Do a check:
@@ -1049,7 +1041,7 @@ It goes into `~/.llmserver/tools/skillspector/COMMIT`. `llmserver versions` list
 
 > **NOTE:** The dependency check of SkillSpector sends the names and versions of the packages that a skill declares to OSV.dev. It does not send the files. Without network access, SkillSpector uses a small list of its own.
 
-> **NOTE:** To stop the use of SkillSpector, type `llmserver config set skillspector off`; `setup` then does not install it. With `auto`, llmserver uses its own copy, else a `skillspector` on `PATH`. To use another copy, give its full path: `llmserver config set skillspector /opt/skillspector/bin/skillspector`.
+> **NOTE:** To stop the use of SkillSpector, type `llmserver config set skillspector off`. To use a copy that is not on `PATH`, give its full path: `llmserver config set skillspector /opt/skillspector/bin/skillspector`.
 
 #### Let a local model review the skills
 
@@ -1712,6 +1704,95 @@ For llama.cpp and Ollama, llmserver gets the SHA-256 checksums of the release fi
 
 > **NOTE:** uv and SearXNG have no version setting. They use the specified version, or `upgrade --latest` for uv.
 
+### 3.39 Start at boot what was running before
+
+llmserver can start again, at boot, the models, the gateway and Open WebUI that were running before. It writes the result to `~/.llmserver/boot.log`.
+
+llmserver keeps a list of what runs, the boot set (`~/.llmserver/state/boot-set`). Each start and stop of a model, of the gateway and of Open WebUI writes the list again. Thus the list is correct also after a power failure or a crash. A model that the gateway or Open WebUI started for itself (for example the best reranker) is not in the list: that service starts it again.
+
+1. Start the models and the services that must start at boot, for example:
+
+   ```bash
+   llmserver 1
+   llmserver 3
+   llmserver webui
+   ```
+
+2. Turn on the boot unit:
+
+   ```bash
+   llmserver autostart on boot
+   ```
+
+   Result: llmserver writes the systemd user unit `~/.config/systemd/user/llmserver.service` and enables it. It turns on linger for your account, so that the unit starts at boot without a login. If it cannot turn on linger, it tells you the command to type.
+
+   > **NOTE:** If linger is off, type `sudo loginctl enable-linger $USER`. Without linger, the unit starts when you log in, not at boot. `llmserver doctor` tells you about this.
+
+3. Show what will start, and the result of the last boot:
+
+   ```bash
+   llmserver boot status
+   ```
+
+4. After the next boot, read the result:
+
+   ```bash
+   cat ~/.llmserver/boot.log
+   ```
+
+   Result: The file shows one line for each item (`[ ok     ]` or `[ FAILED ]` with the reason), the number that started, and then the output of `llmserver ps` and `llmserver webui status`. The three earlier boots are in `boot.log.1` to `boot.log.3`.
+
+At boot, the unit runs `llmserver boot start`:
+
+1. It waits up to 120 seconds for the GPUs that the models used before.
+2. It starts the models in the sequence in which they started before, each with its context and its draft model.
+3. It starts the gateway and Open WebUI, if they operated before.
+
+There is no terminal at boot. Thus a model that needs an answer (a security warning, an approval or a stop of other models) does not start, and `boot.log` tells you why. Start that model one time in a terminal.
+
+At shutdown, the unit runs `llmserver boot stop`. It stops Open WebUI, the models and the gateway. The boot set does not change, so the next boot starts the same items. If a `boot start` operates at that time, it starts no more items, and `boot stop` waits for it (`[ STOPPED]` in `boot.log`).
+
+> **CAUTION:** `systemctl --user stop llmserver.service` stops all models and services of llmserver, also the models that you started in a shell.
+
+> **NOTE:** A model that failed at boot stays in the boot set until you start or stop a model, the gateway or Open WebUI.
+
+> **NOTE:** Engine flags that you gave after `--` on the command line are not in the boot set. Put them in the menu entry (see [3.3](#33-add-remove-and-change-the-models-in-the-menu)).
+
+> **NOTE:** Do not also use `autostart on MODEL` or `autostart on webui` for the same items. Two units then start the same model. `llmserver autostart on boot` tells you when these units are enabled.
+
+To stop the start at boot, type `llmserver autostart off boot`. The models that operate continue to operate.
+
+#### Use a system unit
+
+A system unit starts before any user logs in, and it does not need linger. llmserver does not use sudo, so you install the unit yourself.
+
+1. Write the unit file:
+
+   ```bash
+   llmserver autostart on boot --system-unit
+   ```
+
+   Result: llmserver writes `~/.llmserver/llmserver.service`. The unit operates as your account (`User=`), with your home and llmserver home, and starts after the network and the NVIDIA persistence daemon. llmserver shows the commands to install it.
+
+2. Install and enable the unit:
+
+   ```bash
+   sudo install -m 644 ~/.llmserver/llmserver.service /etc/systemd/system/llmserver.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable llmserver.service
+   ```
+
+3. To remove it:
+
+   ```bash
+   sudo systemctl disable llmserver.service && sudo rm /etc/systemd/system/llmserver.service
+   llmserver autostart off boot
+   ```
+
+> **NOTE:** Use the user unit or the system unit, not both. llmserver refuses to make one when the other exists.
+
+> **NOTE:** If you move the llmserver home or the script, make the unit again.
+
 ---
 
 ## 4. Control the security of models and skills
@@ -1724,9 +1805,10 @@ llmserver does a security check before it downloads or starts a model. The check
 2. It reads the size, the SHA-256 checksum and the scan results of each file.
 3. It selects only the files that the engine needs.
 4. It applies the rules (see [6.11](#611-security-rules)) and makes a decision: pass, ask or refuse.
-5. It downloads the selected files at that commit.
-6. It does a check of each file again: size, format and SHA-256.
-7. It writes a check record.
+5. Before the download, it reads the configuration files, the chat templates and, if the model runs its own code, that code. It refuses code that sends data to the Hub or reads secrets, chat templates that try to leave the template sandbox, and configuration files that are not valid JSON (see [4.20](#420-what-the-content-checks-look-for)).
+6. It downloads the selected files at that commit.
+7. It does a check of each file again: size, format and SHA-256. For a GGUF file, it reads the chat template in the file.
+8. It writes a check record.
 
 Hugging Face scans files with ClamAV, a pickle scanner, Protect AI, JFrog and VirusTotal.
 
@@ -1750,7 +1832,7 @@ The engines get only the checked files:
 
 There are two levels:
 
-| Item | `standard` (default) | `strict` |
+| Item | `standard` | `strict` (default) |
 |---|---|---|
 | A file that Hugging Face flags as unsafe | Refused | Refused |
 | A file that Hugging Face did not scan | Asks | Refused |
@@ -1759,11 +1841,14 @@ There are two levels:
 | `LLMSERVER_VERIFY=off` | Permitted | Not permitted |
 | `LLMSERVER_ALLOW_PICKLE=on` | Permitted | Ignored |
 
-1. Set the level:
+1. To change the level, type one of these commands:
 
    ```bash
+   llmserver config set security standard
    llmserver config set security strict
    ```
+
+> **CAUTION:** At the `standard` level, a model that passes the checks downloads and starts without an approval. Use `standard` only if you cannot approve each model.
 
 ### 4.3 Do a check of a model before you download it
 
@@ -1795,7 +1880,7 @@ If there is no terminal, do one of these steps:
 
 ### 4.5 Approve a model
 
-Do this procedure for `SECURITY=strict`, or for a model that runs its own Python code.
+Do this procedure for each model at the `strict` level (the default), and for a model that runs its own Python code.
 
 1. Do a check of the model (see [4.3](#43-do-a-check-of-a-model-before-you-download-it)).
 2. Approve the model:
@@ -2058,6 +2143,7 @@ If these programs are on `PATH`, llmserver also uses them after each download:
 | `clamscan` (ClamAV) | All model files and all skill files | A virus signature (M-LOCAL-SCAN, S-LOCAL-SCAN) |
 | `modelscan` | Pickle files (only with `LLMSERVER_ALLOW_PICKLE=on`) | Unsafe content |
 | `gitleaks` | The code of a model, and the scripts of a skill | Secrets in the code |
+| `yara` | All files except safetensors and GGUF weights, with the rules in `LLMSERVER_YARA_RULES` | A rule matches |
 
 1. Install the programs with the package manager of your system, if necessary.
 2. Download a model as usual.
@@ -2068,9 +2154,33 @@ If these programs are on `PATH`, llmserver also uses them after each download:
 
 > **NOTE:** To stop the local scanners, set `LLMSERVER_SCANNERS=off`.
 
+To use YARA rules, for example the rules that a security vendor publishes for malicious models:
+
+1. Install `yara`, for example `sudo apt install yara`.
+2. Put the `.yar` files in the default folder, and make sure that only root can change them:
+
+   ```bash
+   sudo mkdir -p /etc/llmserver/yara
+   sudo cp RULES.yar /etc/llmserver/yara/
+   sudo chown -R root:root /etc/llmserver/yara && sudo chmod -R go-w /etc/llmserver/yara
+   ```
+
+3. Type `llmserver doctor`.
+
+   Result: The line `scanners` shows `YARA rules from /etc/llmserver/yara run on downloaded code and text`.
+
+| `LLMSERVER_YARA_RULES` | Result |
+|---|---|
+| `/etc/llmserver/yara` (default) | The `.yar` and `.yara` files in the folder operate. If the folder does not exist or has no rules, llmserver does not use YARA, and `doctor` tells you |
+| A different file or folder | The rules in it operate. The path must exist |
+| `off` | YARA does not operate |
+
+> **CAUTION:** A person who can change the rules can remove the rule that finds a malicious file. `doctor` warns if the group or other users can write to the rules, or if a rule in `/etc` does not belong to root.
+
+> **NOTE:** Before 2.8.4, `modelscan` and `gitleaks` did not run for models from Hugging Face, because the files in the Hugging Face cache have no file names. llmserver now gives each scanner the name of the file.
 ### 4.17 Isolate the engines
 
-If bubblewrap (`bwrap`) is installed, llmserver starts each engine in a sandbox:
+llmserver starts each engine in a sandbox with bubblewrap (`bwrap`). With the default setting (`LLMSERVER_SANDBOX=on`), an engine does not start without the sandbox:
 
 - The system is read-only.
 - The home folder is empty. The engine cannot read SSH keys, cloud credentials, tokens or your files.
@@ -2083,6 +2193,15 @@ If bubblewrap (`bwrap`) is installed, llmserver starts each engine in a sandbox:
 - The GPUs and the network stay available. The server must listen on its port.
 
 Each engine also gets a clean environment, with or without the sandbox. It gets `PATH`, `HOME`, the language variables, the variables of the GPU and engine programs (for example `CUDA_*`, `HIP_*`, `ROCM_*`, `VLLM_*`, `OLLAMA_*`, `OMP_*`), `LD_LIBRARY_PATH`, and the variables in `llmserver.env`. Other variables in your shell, for example cloud keys, tokens and `SSH_AUTH_SOCK`, do not go to the engine. To give a variable to the engines, type `llmserver config set NAME VALUE`.
+
+The engine does not get these variables from `llmserver.env`, with or without the sandbox:
+
+- tokens, keys, passwords and secrets: names with `TOKEN`, `SECRET`, `PASSWORD`, `PASSPHRASE`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` or `AUTH_KEY`;
+- the settings of llmserver (`LLMSERVER_*`).
+
+The engine gets `HF_TOKEN_PATH=/dev/null` and `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, so that the Hugging Face library in the engine finds no token. The engine gets its own API key separately.
+
+> **NOTE:** If an engine needs a secret from `llmserver.env`, add its name to `LLMSERVER_ENGINE_SECRETS`, for example `llmserver config set ENGINE_SECRETS "WANDB_API_KEY"`. A Hugging Face token never goes to an engine. The log tells you which variables llmserver did not give.
 
 1. Install bubblewrap with the package manager of your system, for example:
 
@@ -2104,19 +2223,22 @@ Each engine also gets a clean environment, with or without the sandbox. It gets 
 
 | `LLMSERVER_SANDBOX` | Result |
 |---|---|
-| `auto` (default) | Uses the sandbox if bubblewrap works. Otherwise it starts the engine without a sandbox and tells you |
-| `on` | Refuses to start an engine without a sandbox |
+| `on` (default) | Refuses to start an engine, Open WebUI or SearXNG without a sandbox. The message shows the command that installs bubblewrap |
+| `auto` | Uses the sandbox if bubblewrap works. Otherwise it starts the engine without a sandbox and tells you. At the `strict` level, it refuses to start an engine without the sandbox |
 | `off` | Never uses the sandbox |
 
 > **NOTE:** Some systems do not permit user namespaces for normal users. Then bubblewrap does not work, and `doctor` tells you.
 
+> **CAUTION:** Without the sandbox, an engine can read and change all of `~/.llmserver` (the settings, the API key, the check records) and all your files. On a computer without containers, keep `LLMSERVER_SANDBOX=on`.
+
+A model that runs its own Python code (vLLM with `--trust-remote-code`) starts only in the sandbox:
+
+| Level | Without the sandbox |
+|---|---|
+| `standard` | Refused (`M-NO-SANDBOX`). To start it one time without the sandbox, add `--accept-risk M-NO-SANDBOX`. A start from the gateway, from `autostart` or at boot is refused |
+| `strict` | Refused |
+
 > **NOTE:** If an engine needs to write to a different folder, add the folder to `LLMSERVER_SANDBOX_RW` (absolute paths, separated by spaces).
-
-> **NOTE:** Since 2.8.3, the sandbox hides the other disks: `/mnt` (under WSL2, the Windows drives such as `/mnt/c`), `/media` and `/run/media`. To hide more folders, set `LLMSERVER_SANDBOX_HIDE` (absolute paths, separated by spaces), for example `LLMSERVER_SANDBOX_HIDE="/data /srv"`. The model store, the engines and the folders in `LLMSERVER_SANDBOX_RW` are bound again after this, so they stay visible wherever they are.
-
-> **NOTE:** Since 2.8.3, an engine gets a new `/dev` with only the GPU devices: `/dev/nvidia*`, `/dev/dri`, `/dev/kfd`, `/dev/dxg` (WSL2) and `/dev/infiniband`, and a private `/dev/shm`. The other devices of the computer, and its shared memory with your programs, are not visible. If an engine needs a device that is not in this list (the engine log shows a device error), set `LLMSERVER_SANDBOX_DEV=all` to give it all of `/dev`, as before 2.8.3.
-
-> **NOTE:** The sandbox does not block the network. A model that you approved to run its own Python code (`trust approve --remote-code`) can still send what it can read. Hiding the other disks makes that set smaller.
 
 > **NOTE:** The sandbox does not limit the network. llmserver starts the engines offline, but code in a model could still connect to the network. It could also connect to abstract sockets (for example an X11 display) and to the system D-Bus.
 
@@ -2159,9 +2281,49 @@ The checks do not find all problems:
 - A person with your user rights can change the files and the records.
 - Without bubblewrap, an engine runs with all your user rights. With bubblewrap, it can still use the network.
 - The engine gets its API key in its environment, so code in a model can read that key.
-- A model in the terminal runs commands. In the sandbox, it can use the network and the services on `127.0.0.1` (the gateway, the models, Open WebUI). Without a key on `127.0.0.1` (`LLMSERVER_AUTH=auto`), it can use the models. Use `LLMSERVER_AUTH=key` to prevent this.
+- A model in the terminal runs commands. In the sandbox, it can use the network and the services on `127.0.0.1` (the gateway, the models, Open WebUI). With `LLMSERVER_AUTH=auto`, it can use the models on `127.0.0.1` without a key. `LLMSERVER_AUTH=key` (the default) prevents this, but not for Ollama, which cannot check a key.
 - With `webui_terminal host`, a model has all your user rights.
 - A version that you set with a version setting was not tested with this llmserver.
+- The content checks (see [4.20](#420-what-the-content-checks-look-for)) find known methods. Code can hide what it does in ways that no pattern finds. Read the code before you approve it (`llmserver trust show MODEL --code`).
+- The sandbox does not block the network. Code in a model can connect to `huggingface.co` or to an other site. The content checks and the removal of the tokens make this less dangerous, but do not prevent it.
+
+### 4.20 What the content checks look for
+
+Before a download, llmserver reads the configuration files (`config.json`, `tokenizer_config.json`, `processor_config.json`, `preprocessor_config.json`, `generation_config.json`, `chat_template.json`) and the `.jinja` files. If the model runs its own code, it also reads each `.py` file at the top of the repository. For a GGUF model, it reads the chat template that Hugging Face shows before the download, and the chat template in the file after the download.
+
+| Rule | What llmserver finds | Why |
+|---|---|---|
+| M-CONFIG-INVALID | A configuration file that is not valid JSON | A loader stops before it reads `auto_map`, and scanners see no code. An older commit, or a corrected file, then runs the code |
+| M-REMOTE-CODE | `auto_map` in the model, tokenizer or processor configuration | The loader runs code from the repository |
+| M-CODE-EXFIL | Code that sends data to the Hub (`/commit/`, `create_commit`, `upload_file`), reads `/proc/*/environ`, a service-account token or credential files (`~/.ssh`, the Hugging Face token, `~/.llmserver`), or holds a Hugging Face token (`hf_...`, or `aGZf...` in base64). Also a token in a configuration file or a template | This is how malicious models take secrets and send them out through `huggingface.co` |
+| M-CODE-RISK | Code that runs commands, runs generated code (`exec`, `eval`), unpickles data, decodes hidden data, opens network connections, loads native code, reads the full environment, or loads pickles without `weights_only=True`. Code that is too large to check | Some correct models do this. Read the lines that llmserver shows before you approve |
+| M-TEMPLATE | A chat template with Python internals (`__globals__`, `__class__`, ...), the `attr` filter, escaped underscores, commands, or `import`/`include` | These are the methods to leave the template sandbox |
+| M-NEW-SOURCE | Code from a repository that is less than 30 days old or had fewer than 1,000 downloads in 30 days, from an account that is less than 90 days old, or from an organization that is not verified and has one member | Malicious repositories are usually new. The account of the reported campaign was made 22 minutes before its first repository |
+
+The message of each finding gives the file and the line.
+
+### 4.21 The default security settings
+
+Since 2.8.5, these settings are the defaults. You do not have to set them:
+
+| Setting | Default | Result |
+|---|---|---|
+| `LLMSERVER_SANDBOX` | `on` | The engines, Open WebUI, SearXNG and Open Terminal operate only in the sandbox (see [4.17](#417-isolate-the-engines)) |
+| `LLMSERVER_SECURITY` | `strict` | Each model needs `llmserver trust approve MODEL`. A file that Hugging Face did not scan is refused (see [4.2](#42-select-the-security-level)) |
+| `LLMSERVER_AUTH` | `key` | Each client needs the API key, also on `127.0.0.1`. `llmserver env MODEL` shows it |
+| `LLMSERVER_YARA_RULES` | `/etc/llmserver/yara` | The rules in this folder examine the downloaded code and text (see [4.16](#416-use-local-scanners)) |
+
+1. Do a check of the settings:
+
+   ```bash
+   llmserver doctor
+   ```
+
+   Result: If a setting is weaker than its default, the line `security` shows the setting and the command that sets the default.
+
+> **NOTE:** The settings file of a setup before 2.8.5 does not contain `LLMSERVER_SANDBOX` and `LLMSERVER_SECURITY`. Thus the new defaults apply to it. The first command after the upgrade tells you this one time and shows the commands for the old behaviour. Each model that you checked before needs `llmserver trust approve MODEL` one time. The setup wrote `LLMSERVER_AUTH`, thus your value stays. A start at boot writes a refusal to `boot.log` until you approve the model.
+
+> **CAUTION:** If you set a weaker value, write down why. `sandbox off` gives the engines your full user rights, with `~/.llmserver`. `security standard` starts models without an approval. `auth auto` lets each user of this computer use your models.
 
 ---
 
@@ -2199,7 +2361,8 @@ The checks do not find all problems:
 - the SHA-256 of the script (compare it with the release);
 - other accounts that can log in, when models on `127.0.0.1` need no key;
 - the `models share` block: it must point to this home, and the store must be `private`;
-- NVIDIA SkillSpector: if it is installed, its version, and if the review is set.
+- NVIDIA SkillSpector: if it is installed, its version, and if the review is set;
+- the boot unit: linger, and items that failed at the last boot (`boot.log`).
 
 `doctor --fix` repairs the engines in two different ways:
 
@@ -2264,6 +2427,19 @@ If llmserver stops unexpectedly (for example `kill -9` or a power failure), do t
 | `llama.cpp has no release ... on GitHub` (or Ollama) | The version in the setting does not exist | Find the name of the release on GitHub, or remove the setting |
 | `'versions --latest' needs llmserver's runtime` | The runtime is not installed | Type `llmserver install runtime` |
 | `could not ask GitHub for the latest ...` or `could not ask PyPI ...` (`versions --latest`) | No network access to the server, or GitHub limits the requests | Try again later. Set `LLMSERVER_GITHUB_API` or `LLMSERVER_PYPI` for a mirror |
+| `M-CODE-EXFIL ... cannot be accepted. Do not use this model` | The code sends data out, reads secrets, or holds a token | Do not use the model. Report it to Hugging Face |
+| `[M-CODE-RISK]` | The code does something that needs a review | Read the lines (`llmserver trust show MODEL --code` after the approval, or on the Hub). Then accept with `--accept-risk M-CODE-RISK` (standard level) |
+| `[M-TEMPLATE]` | The chat template tries to leave the template sandbox | Do not use the model. If you read the template and it is correct, add `--accept-risk M-TEMPLATE` |
+| `[M-CONFIG-INVALID]` | A configuration file is not valid JSON, or it is too large to check | Do not use this commit. A correct repository has valid configuration files |
+| `[M-NEW-SOURCE]` | The code comes from a new or little-used repository or account | Use a well-known source. Or read the code and add `--accept-risk M-NEW-SOURCE` (standard level) |
+| `[M-NO-SANDBOX]` | A model with its own code, and the sandbox does not work | Install bubblewrap (see [4.17](#417-isolate-the-engines)). Or add `--accept-risk M-NO-SANDBOX` for one start (standard level) |
+| `the strict level runs engines only in the sandbox` | `LLMSERVER_SECURITY=strict`, and bubblewrap does not work | Install bubblewrap, or set `LLMSERVER_SANDBOX=off` |
+| `LLMSERVER_YARA_RULES ... does not exist`, or `yara is not installed` (`doctor`) | The YARA setting is not correct | Correct the path, or install `yara` |
+| `YARA rules ... can be changed by others` (`doctor`) | The group or other users can write to the rules, or a rule in `/etc` does not belong to root | Type the `chown` and `chmod` commands that the message shows |
+| `weaker than the defaults` (`doctor`) | A security setting is not its default | Type the commands that the message shows, or keep the setting on purpose |
+| `linger is off ..., so this starts at login, not at boot` | Your account has no linger | Type `sudo loginctl enable-linger $USER` |
+| `the last boot did not start everything` (`doctor`), or `[ FAILED ]` in `boot.log` | An item did not start at boot. The line gives the reason | Exit 4: start the model one time in a terminal and answer. Exit 3: the security checks refused it. Then type `llmserver boot status` |
+| `the user unit is enabled; with both, two units would start the same things` | `autostart on boot --system-unit` when the user unit exists (or the reverse) | Type `llmserver autostart off boot`, or remove the system unit with sudo |
 | `could not resolve Open WebUI X` (or vLLM, Open Terminal) | The version is not on PyPI, or it needs a different Python | Set a different version, or remove the setting |
 | `... is set and wins over --latest` | A version setting is set | No action. To follow `--latest`, remove the setting |
 | `Open Terminal runs only in the sandbox ... so Open WebUI has no terminal` | `webui_terminal on`, and bubblewrap does not work or `LLMSERVER_SANDBOX=off` | Install bubblewrap (see [4.17](#417-isolate-the-engines)). Or type `llmserver config set webui_terminal host` (no sandbox) or `off` |
@@ -2308,7 +2484,9 @@ If llmserver stops unexpectedly (for example `kill -9` or a power failure), do t
 | `is signed by a key that is not in` | The key is not permitted | Add the key to the `allowed_signers` file, or use a different bundle |
 | `do not match SHA256SUMS` or `does not list` | The bundle changed after export | Get the bundle again. Do not use the changed bundle |
 | `the bundle does not contain` | The bundle is for a different machine or GPU | Export again on a machine of the same type |
-| `bubblewrap does not work here` | `LLMSERVER_SANDBOX=on`, and the sandbox is not available | Install bubblewrap, or permit user namespaces, or set `LLMSERVER_SANDBOX=auto` |
+| `the sandbox does not work here` | `LLMSERVER_SANDBOX=on` (the default), and the sandbox is not available | Install bubblewrap with the command in the message, or permit user namespaces. To operate without the sandbox, type `llmserver config set sandbox off` |
+| `SECURITY=strict needs an approved record` | The model has a check record, but no approval | Type `llmserver trust show MODEL`, then `llmserver trust approve MODEL` |
+| HTTP 401 from a model on `127.0.0.1` | `LLMSERVER_AUTH=key` (the default): each client needs the key | Use `eval "$(llmserver env MODEL)"`, or send the key in the `Authorization` header |
 | An engine in the sandbox cannot write a file | The folder is read-only in the sandbox | Add the folder to `LLMSERVER_SANDBOX_RW`, or set `LLMSERVER_SANDBOX=off` for a test |
 | `garak is not installed` | `eval --garak` without a terminal | Add `--yes`, or type the command in a terminal |
 | `M-LOCAL-SCAN` or `S-LOCAL-SCAN` | A local scanner found a problem | Read the message of the scanner. Use a different model or skill |
@@ -2324,7 +2502,7 @@ If llmserver stops unexpectedly (for example `kill -9` or a power failure), do t
 | `is already running` | The model operates | Use it, or use `--restart` |
 | `no free port` | All ports in the range are in use | Stop a model, or increase `LLMSERVER_PORT_SPAN` |
 | `several models are running; say which` | The command needs a model | Give a menu number, a name or a port |
-| `refusing to serve ... without authentication` | Network access without a key | Set `LLMSERVER_AUTH=auto` |
+| `refusing to serve ... without authentication` | Network access without a key | Set `LLMSERVER_AUTH=key` |
 | `accepted a request without the API key` | The engine ignored the key | Use `--api-key-file` after `--` |
 | `was not healthy after 900s` | The model loads slowly | Increase `LLMSERVER_READY_TIMEOUT` |
 | `checksum MISMATCH` two times | The download is damaged | Do a check of the disk and the network |
@@ -2359,6 +2537,8 @@ If llmserver stops unexpectedly (for example `kill -9` or a power failure), do t
 | `config edit [tuning]` | Opens the settings (or the tuning rules) in your editor, then does a check |
 | `key show`, `key new` | Shows where the API key is, or makes a new key |
 | `autostart [list]`, `autostart on\|off MODEL...` | Starts models when you log in (systemd user services) |
+| `autostart on\|off boot [--system-unit]` | Starts at boot what was running before, and writes `boot.log` (see [3.39](#339-start-at-boot-what-was-running-before)) |
+| `boot [status\|save\|start\|stop]` | Shows the boot set and the last boot. `save` writes the boot set now. `start` and `stop` are what the boot unit runs |
 | `stop MODEL` or `stop all` | Stops one model or all models |
 | `pin MODEL`, `unpin MODEL` | Protects a model from a stop, or removes the protection |
 | `webui [start\|stop\|restart\|status\|admin]` | Open WebUI, a web chat for people on the network. Installs it on first use, and asks for the admin account on the first start. `restart` applies changed settings. `admin` creates the admin account when there is none |
@@ -2431,6 +2611,7 @@ If llmserver stops unexpectedly (for example `kill -9` or a power failure), do t
 | `--garak`, `--probes LIST` | Also runs garak, with these probes (`eval`) |
 | `--force` | Replaces or removes a changed skill, or a skill that llmserver did not install (`skills`) |
 | `--fix` | Repairs (`doctor`) |
+| `--system-unit` | Writes a system unit file for you to install with sudo (`autostart on boot`) |
 | `--latest` | `upgrade`: uses the newest verified versions. Components with a version setting do not change. `versions`: shows the newest releases |
 | `-y`, `--yes` | Accepts without a question (`setup`, `install`, `uninstall`, `restore`, `models prune`, security warnings). It does not approve the Python code of a model. With `chat`, it only starts the model: security warnings of that model still need an answer |
 | `-v`, `--verbose` | Shows more details |
@@ -2468,7 +2649,7 @@ Put the settings in `~/.llmserver/llmserver.env`.
 | `LLMSERVER_HOST` | `127.0.0.1` | The network address |
 | `LLMSERVER_PORT` | `8080` | The first port |
 | `LLMSERVER_PORT_SPAN` | `100` | The number of ports after the first port |
-| `LLMSERVER_AUTH` | `auto` | `auto`, `key` or `none` |
+| `LLMSERVER_AUTH` | `key` | `key` (each client), `auto` (only clients on the network) or `none` |
 | `LLMSERVER_ALLOW_INSECURE` | `0` | `1` permits network access without authentication |
 | `LLMSERVER_CTX` | `32768` | The context of each model: a number, `fit` or `auto` |
 | `LLMSERVER_MAX_MODELS` | `0` | The maximum number of models. `0` is no limit |
@@ -2484,10 +2665,10 @@ Put the settings in `~/.llmserver/llmserver.env`.
 | `LLMSERVER_VRAM_GUARD` | `enforce` | `off`, `warn`, `enforce` or `strict` (see [6.7](#67-vram-guard)) |
 | `LLMSERVER_VRAM_RESERVE_MB` | `512` | The free GPU memory to keep on each GPU |
 | `LLMSERVER_VERIFY` | `require` | `require` or `off`: the SHA-256 check of each model file. `strict` needs `require` |
-| `LLMSERVER_SECURITY` | `standard` | `standard` or `strict` (see [4.2](#42-select-the-security-level)) |
+| `LLMSERVER_SECURITY` | `strict` | `strict` or `standard` (see [4.2](#42-select-the-security-level)) |
 | `LLMSERVER_SECURITY_FLOOR` | empty | Only in `/etc/llmserver_env`, owned by root: the lowest level that users can set |
 | `LLMSERVER_ALLOW_PICKLE` | `off` | `on` permits vLLM models that have only pickle weights. Not with `strict` |
-| `LLMSERVER_SANDBOX` | `auto` | `auto`, `on` or `off`: run the engines in a bubblewrap sandbox (see [4.17](#417-isolate-the-engines)) |
+| `LLMSERVER_SANDBOX` | `on` | `on`, `auto` or `off`: run the engines in a bubblewrap sandbox (see [4.17](#417-isolate-the-engines)) |
 | `LLMSERVER_GATEWAY_HOST`, `LLMSERVER_GATEWAY_PORT` | `127.0.0.1`, `8000` | The address of the gateway (see [3.33](#333-use-one-address-for-all-models-the-gateway)) |
 | `LLMSERVER_GATEWAY_AUTOLOAD` | `off` | `on`: the gateway starts a checked menu model when a request names it |
 | `LLMSERVER_GATEWAY_IDLE_STOP` | `0` | Minutes: the gateway stops a model that it started after this idle time. `0` is never |
@@ -2499,10 +2680,10 @@ Put the settings in `~/.llmserver/llmserver.env`.
 | `LLMSERVER_WEBUI_TERMINAL`, `_WEBUI_TERMINAL_PORT` | `on`, `8889` | The terminal in Open WebUI: `on` (sandbox), `host` (no sandbox) or `off`; its port on `127.0.0.1` (see [3.37](#337-let-the-models-use-a-terminal-open-terminal)) |
 | `LLMSERVER_LLAMA_VERSION`, `_OLLAMA_VERSION`, `_VLLM_VERSION`, `_WEBUI_VERSION`, `_WEBUI_TERMINAL_VERSION` | empty (the specified version) | The version that `install` and `upgrade` install (see [3.38](#338-choose-the-versions)) |
 | `LLMSERVER_SANDBOX_RW` | empty | More folders that the engines can write in the sandbox (absolute paths) |
-| `LLMSERVER_SANDBOX_HIDE` | empty | More folders that every sandbox hides, after `/mnt`, `/media` and `/run/media` (absolute paths) |
-| `LLMSERVER_SANDBOX_DEV` | `gpu` | `gpu`: an engine sees only the GPU devices. `all`: all of `/dev` |
+| `LLMSERVER_YARA_RULES` | `/etc/llmserver/yara` | A YARA rule file, or a folder of `.yar` files, for the local scanners; `off` = none. The default folder is skipped if it has no rules (see [4.16](#416-use-local-scanners)) |
+| `LLMSERVER_ENGINE_SECRETS` | empty | Secret variables from `llmserver.env` that the engines may get (names, separated by spaces). Never a Hugging Face token |
 | `LLMSERVER_SCANNERS` | `auto` | `auto` uses `clamscan`, `modelscan` and `gitleaks` if they are on `PATH`. `off` (also stops SkillSpector) |
-| `LLMSERVER_SKILLSPECTOR` | `auto` | `auto` uses llmserver's own NVIDIA SkillSpector (installed by `setup`), else one on `PATH`, for marketplace skills. `off` (and `setup` does not install it). Or the full path of the program |
+| `LLMSERVER_SKILLSPECTOR` | `auto` | `auto` uses NVIDIA SkillSpector for marketplace skills if it is on `PATH`. `off`. Or the full path of the program |
 | `LLMSERVER_SKILLS_REVIEW` | `off` | `off`, or the name of a model that the gateway serves: SkillSpector's LLM review uses that model (see [3.25](#325-install-skills-for-ai-agents)) |
 | `LLMSERVER_TRUST_SIGNERS` | empty | An ssh `allowed_signers` file. Bundles must have a good signature from one of its keys. Necessary with `strict` |
 | `LLMSERVER_SKILLS` | `ask` | `ask`, `on` or `off`: `setup` offers, installs or skips the generated skills |
@@ -2513,14 +2694,14 @@ Put the settings in `~/.llmserver/llmserver.env`.
 | `LLMSERVER_LOG_LEVEL` | `info` | `info` or `debug` |
 | `LLMSERVER_LOG_MAX_MB` | `5` | The maximum size of `install.log` |
 | `LLMSERVER_LLAMA_SOURCE`, `_VLLM_SOURCE`, `_OLLAMA_SOURCE` | `managed` | `managed`, `system` (from `PATH`), or the full path of your own program or its folder |
-| `LLMSERVER_LLAMA_BUILD` | `auto` | `auto`, `cpu`, `vulkan`, `cuda-12` or `cuda-13` (the release's newest build of that CUDA version) |
+| `LLMSERVER_LLAMA_BUILD` | `auto` | `auto`, `cpu`, `vulkan`, `cuda-12.8` or `cuda-13.4` |
 | `LLMSERVER_AUTO_INSTALL` | `on` | `on` installs the runtime when necessary |
 | `LLMSERVER_HOME` | `~/.llmserver` | The llmserver home. Only in the environment or in `/etc/llmserver_env` |
 | `LLMSERVER_MODEL_STORE` | `shared` | `shared`: the model files go into the shared caches. `private`: into `models/` in the llmserver home. `HF_HOME`, `HF_HUB_CACHE` and `OLLAMA_MODELS` have priority. To let other tools use the private store, see `models share` |
 | `LLMSERVER_GITHUB`, `LLMSERVER_GITHUB_API`, `LLMSERVER_PYPI`, `LLMSERVER_VLLM_ROCM_INDEX`, `LLMSERVER_FLASHINFER_INDEX` | the public servers | The download and update servers |
 | `LLMSERVER_SYSFS`, `LLMSERVER_PROCFS`, `LLMSERVER_DEVFS` | `/sys`, `/proc`, `/dev` | The locations of the system information |
 
-You can also put engine variables in the file, for example `HF_TOKEN`, `HF_HOME`, `OLLAMA_MODELS` and `UV_INDEX_URL`. The engines get these variables (see [4.17](#417-isolate-the-engines)).
+You can also put engine variables in the file, for example `HF_HOME`, `OLLAMA_MODELS` and `UV_INDEX_URL`. The engines get these variables (see [4.17](#417-isolate-the-engines)). llmserver uses `HF_TOKEN` for its downloads, but does not give it, or any other secret, to the engines.
 
 ### 6.5 Files and folders
 
@@ -2544,6 +2725,9 @@ All paths in the first table are in the llmserver home, `~/.llmserver` (mode 700
 | `state/running/` | One record for each model that operates |
 | `state/ports`, `state/pins` | The port of each model, and the pinned models |
 | `state/rollback.*` | Records of models that a start stopped |
+| `state/boot-set` | What runs now: the boot unit starts it again at boot |
+| `boot.log`, `boot.log.1` to `boot.log.3` | The result of the last boot and of the three boots before it (mode 600) |
+| `llmserver.service` | The system unit, only after `autostart on boot --system-unit` |
 | `state/sandbox/` | The private cache folder of each engine in the sandbox |
 | `skills/` | The skills for AI agents |
 | `trust/records/model/` | One check record (JSON) for each model and commit |
@@ -2562,6 +2746,8 @@ Other paths:
 | `/etc/llmserver_env` | Optional settings for all users |
 | `~/.agents/skills/`, `~/.claude/skills/` | Links to the skills in the home (`CLAUDE_CONFIG_DIR` changes the second folder) |
 | `~/.local/bin/hf` | The `hf` link, only after `llmserver hf --link` |
+| `~/.config/systemd/user/llmserver.service` | The boot unit, only after `autostart on boot` |
+| `/etc/systemd/system/llmserver.service` | The system unit, only if you installed it |
 | `~/.cache/huggingface/hub/` | The Hugging Face models (other programs share them) |
 | `~/.ollama/models/` | The Ollama models (other programs share them) |
 
@@ -2648,6 +2834,12 @@ To install a different version, see [3.38](#338-choose-the-versions).
 | M-NO-HASH | Hugging Face gave no checksum. llmserver records the local checksum | Note | Refuse | Not possible |
 | M-LOCAL-FILE | The model is a file on this computer, not from Hugging Face: there are no scan results. llmserver checks the file itself | Ask | Ask, then approval | `--accept-risk` |
 | M-ATTACHED | An attached Ollama server keeps its files where llmserver cannot read them | Note | Refuse | `--accept-risk` |
+| M-CONFIG-INVALID | A configuration file is not valid JSON, cannot be read, or is too large to check | Refuse | Refuse | Not possible |
+| M-CODE-EXFIL | Code sends data to the Hub, reads secrets or credential files, or a file holds a Hugging Face token | Refuse | Refuse | Not possible |
+| M-CODE-RISK | Code runs commands or generated code, unpickles, decodes hidden data, opens connections or loads native code; or it is too large to check | Ask | Refuse | `--accept-risk` |
+| M-TEMPLATE | A chat template tries to leave the template sandbox | Refuse | Refuse | `--accept-risk` |
+| M-NEW-SOURCE | Code from a new or little-used repository or account | Ask | Refuse | `--accept-risk` |
+| M-NO-SANDBOX | A model with its own code, and the sandbox does not work (checked at the start) | Refuse | Refuse | `--accept-risk` for one start (standard only) |
 | M-SKIPPED, M-GATED | Information | Note | Note | — |
 | S-NOT-LISTED | The skill is not in the Hugging Face skills marketplace | Refuse | Refuse | Not possible |
 | S-FILETYPE, S-LINK, S-SIZE, S-NO-SKILLMD | A binary file, a file type that skills do not need, a link, a path outside the skill, a file over 1 MB, a skill over 5 MB, or no `SKILL.md` | Refuse | Refuse | Not possible |
@@ -2661,7 +2853,7 @@ To install a different version, see [3.38](#338-choose-the-versions).
 | S-DOMAINS | Sites outside Hugging Face, GitHub and PyPI | Note | Ask | `--accept-risk` |
 | S-TOOLS | The skill asks for tools that the agent can use without a question | Note | Ask | `--accept-risk` |
 | S-SCRIPTS | The skill has scripts (llmserver does not run them) | Note | Note | — |
-| M-LOCAL-SCAN, S-LOCAL-SCAN | A local scanner (`clamscan`, `modelscan`, `gitleaks`) found a problem | Refuse | Refuse | `--accept-risk` |
+| M-LOCAL-SCAN, S-LOCAL-SCAN | A local scanner (`clamscan`, `modelscan`, `gitleaks`, `yara`) found a problem | Refuse | Refuse | `--accept-risk` |
 | S-SKILLSPECTOR | SkillSpector recommends `DO_NOT_INSTALL` (risk score above 50) | Refuse | Refuse | `--accept-risk` |
 | S-SKILLSPECTOR-WARN | SkillSpector recommends `CAUTION` (risk score 21 to 50) | Ask | Refuse | `--accept-risk` |
 | S-SKILLSPECTOR-INCOMPLETE | SkillSpector failed, did not analyse all files, used a baseline, or the requested LLM review did not run | Ask | Refuse | `--accept-risk` |
@@ -2871,7 +3063,7 @@ To reset one setting, type `llmserver config unset NAME`. To reset all settings:
 4. Type `y` to uninstall.
 
    Result: llmserver does these steps in this sequence:
-   1. It disables and deletes the systemd units `llmserver@.service`, `llmserver-webui.service` and `llmserver.service`, if they exist.
+   1. It disables and deletes the systemd units `llmserver@.service`, `llmserver-webui.service` and `llmserver.service`, if they exist. It cannot remove a system unit in `/etc/systemd/system`: it shows the sudo command for that.
    2. It stops all models that it started.
    3. It deletes the models that it downloaded, if you selected this.
    4. It removes the skills that it installed and their links, if you did not change the skills.

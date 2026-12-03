@@ -40,7 +40,7 @@
 
 set -euo pipefail
 
-readonly PROG=llmserver VERSION=2.8.4
+readonly PROG=llmserver VERSION=2.8.5
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
   echo "$PROG: bash 4.4 or newer is required (this is $BASH_VERSION)" >&2; exit 1
 fi
@@ -175,6 +175,17 @@ read_env_file "$env_file"
 setting() {  # NAME default -> environment, else settings file, else default
   local n=$1
   if [[ -v $n ]]; then printf '%s\n' "${!n}"; elif [[ -v ENVF[$n] ]]; then printf '%s\n' "${ENVF[$n]}"; else printf '%s\n' "${2-}"; fi
+}
+# YARA rules: the default folder is used when it holds rules, and skipped quietly when it does not.
+# A path set by hand must exist; 'off' or an empty value turns the rules off.
+readonly YARA_DEFAULT=/etc/llmserver/yara
+yara_has_rules() { [[ -f $1 ]] || compgen -G "$1/*.yar" >/dev/null || compgen -G "$1/*.yara" >/dev/null; }
+yara_rules() {  # -> the rule file or folder in effect, or nothing
+  local r
+  r=$(setting LLMSERVER_YARA_RULES "$YARA_DEFAULT")
+  [[ $r == off ]] && return 0
+  [[ $r == "$YARA_DEFAULT" ]] && ! yara_has_rules "$r" && return 0
+  printf '%s\n' "$r"
 }
 # engine variables from the settings file reach llmserver itself and every engine it starts
 declare -A ENVF_EXPORTED=()
@@ -361,6 +372,13 @@ Usage:
   $PROG key [show|new]        the API key for clients: where it is, or make a new one
   $PROG autostart [list] / autostart on|off MODEL...
                               start models when you log in (systemd user services)
+  $PROG autostart on|off boot [--system-unit]
+                              at boot, start again what was running before (models, the gateway,
+                              Open WebUI) and write boot.log; a user unit with linger, or with
+                              --system-unit a system unit file for you to install with sudo
+  $PROG boot [status|save|start|stop]
+                              what the boot unit starts, and the last boot.log; 'start' and
+                              'stop' are what the unit runs
   $PROG doctor [--fix] [--json]
                               check that llmserver's records match what is running; --fix
                               repairs them and restarts models an interrupted start stopped
@@ -373,7 +391,7 @@ Usage:
                               run the security checks without downloading: commit, files,
                               Hugging Face scan results, rules, decision
   $PROG trust approve MODEL [--remote-code] [--accept-risk ID]...
-                              check, download and approve MODEL (needed with SECURITY=strict);
+                              check, download and approve MODEL (needed at the default level, strict);
                               --remote-code allows its own Python code for this commit only
   $PROG trust revoke MODEL    withdraw the approval (stops it if it is running)
   $PROG trust show MODEL [--code] [--json]
@@ -443,9 +461,8 @@ refuses otherwise), lru (stops them), never (refuses). Pinned models are never s
 Before a model is downloaded or started, llmserver resolves the exact commit, reads Hugging
 Face's scan results for every file, downloads only the files the engine needs (no pickle or
 other formats), checks them again by SHA-256, size and format, and writes a check record.
-Starts use the recorded commit, offline, in a bubblewrap sandbox when bwrap is installed
-(read-only system, empty home). LLMSERVER_SECURITY=strict also needs an explicit
-'trust approve'. A refusal exits with status 3; a needed answer or approval with status 4.
+Starts use the recorded commit, offline, in a bubblewrap sandbox (read-only system, empty
+home). At the default level, strict, each model also needs an explicit 'trust approve'. A refusal exits with status 3; a needed answer or approval with status 4.
 
 Options:
   -e, --engine NAME     llama | vllm | ollama, for a MODEL given without a prefix
@@ -524,7 +541,7 @@ EOF2
 readonly KNOWN_OPTS=(--engine --host --port --ctx --dry-run --insecure --no-vram-guard --no-preflight
   --yes --help --version --list --download --purge-models --keep-config --keep-script --runs --long
   --gen --history --draft --draft-n --no-draft --restart --evict --offload --foreground --json
-  --verbose --follow --errors --lines --fix --latest --accept-risk --remote-code --code --deep --project --global --force
+  --verbose --follow --errors --lines --fix --latest --accept-risk --remote-code --code --deep --project --global --force --system-unit
   --output --with-engines --sign --from --sbom --garak --probes --purge --system --think --reasoning)
 lev() {  # a b -> edit distance (short words only)
   local a=$1 b=$2 i j c prev=() cur=()
@@ -541,7 +558,7 @@ lev() {  # a b -> edit distance (short words only)
   printf '%s\n' "${prev[${#b}]}"
 }
 COMMANDS=(setup list download ps status stop env logs log start uninstall check bench capacity pin unpin doctor install upgrade
-  rollback versions trust model models config key autostart chat gateway webui skills export import eval hf backup restore)
+  rollback versions trust model models config key autostart boot chat gateway webui skills export import eval hf backup restore)
 cmd_typo() {  # a bare word that is not in the menu: a mistyped command? -> dies with a suggestion
   local w=${1,,} c d best="" bd=99
   [[ $1 =~ ^[A-Za-z]+$ && ${#1} -ge 2 ]] || return 0
@@ -568,7 +585,7 @@ opt_fix=0 opt_latest=0 dry=0 insecure=0 guard_off=0 preflight=1 yes=0 restart=0 
 purge_models=0 keep_config=0 keep_script=0 b_runs=3 b_long="" b_gen=128 b_history=0 bench_opt=0
 l_follow=0 l_errors=0 l_lines=40 log_opt=0 opt_remote_code=0 opt_code=0 opt_deep=0 sub=""
 opt_garak=0 opt_probes="" opt_project=0 opt_force=0 opt_output="" opt_with_engines=0 opt_sign="" opt_from="" opt_sbom=0 export_names=()
-pass=() positional=() opt_accept=() hf_args=() skill_names=() model_args=() config_args=() chat_args=() purge=0 opt_system="" opt_think=0 opt_reasoning=""
+pass=() positional=() opt_accept=() hf_args=() skill_names=() model_args=() config_args=() chat_args=() purge=0 opt_system="" opt_think=0 opt_reasoning="" opt_system_unit=0
 if [[ ${1-} == hf ]]; then cmd=hf; shift; hf_args=("$@"); set --; fi   # everything after 'hf' is for the hf CLI
 need_value() { (($# >= 2)) || die "option $1 needs a value"; }
 while (($#)); do
@@ -621,6 +638,7 @@ while (($#)); do
     --lines=*) l_lines=${1#*=} log_opt=1 ;;
     --purge-models) purge_models=1 ;;
     --purge) purge=1 ;;
+    --system-unit) opt_system_unit=1 ;;
     --system) need_value "$@"; opt_system=$2; shift ;;
     --system=*) opt_system=${1#*=} ;;
     --think) opt_think=1 ;;
@@ -647,7 +665,7 @@ while (($#)); do
 done
 if [[ -z $cmd && ${#positional[@]} -gt 0 ]]; then
   case ${positional[0]} in
-    setup|list|download|status|ps|stop|env|logs|log|serve|start|uninstall|check|bench|capacity|pin|unpin|doctor|install|upgrade|rollback|versions|trust|models|model|menu|config|key|autostart|chat|gateway|webui|skills|export|import|eval|backup|restore)
+    setup|list|download|status|ps|stop|env|logs|log|serve|start|uninstall|check|bench|capacity|pin|unpin|doctor|install|upgrade|rollback|versions|trust|models|model|menu|config|key|autostart|boot|chat|gateway|webui|skills|export|import|eval|backup|restore)
       cmd=${positional[0]}; positional=("${positional[@]:1}") ;;
   esac
 fi
@@ -661,6 +679,11 @@ if [[ $cmd == gateway || $cmd == webui ]]; then
   if [[ $cmd == webui ]]; then [[ $sub =~ ^(start|stop|restart|status|admin)$ ]] || die "say what to do: '$PROG webui start|stop|restart|status|admin'"
   else [[ $sub =~ ^(start|stop|status)$ ]] || die "say what to do: '$PROG gateway start|stop|status'"; fi
 fi
+if [[ $cmd == boot ]]; then
+  sub=${positional[0]-status}; positional=("${positional[@]:1}")
+  [[ $sub =~ ^(status|save|start|stop)$ ]] || die "say what to do: '$PROG boot status|save|start|stop'"
+fi
+((opt_system_unit)) && [[ $cmd != autostart ]] && die "--system-unit only applies to '$PROG autostart on|off boot'"
 if [[ $cmd == config || $cmd == key || $cmd == autostart ]]; then
   sub=${positional[0]-}; config_args=("${positional[@]:1}"); positional=()
   case $cmd:$sub in
@@ -733,7 +756,7 @@ declare -A CFG=(
   [HOST]=127.0.0.1
   [PORT]=8080                 # first port; each model gets its own, counting up from here
   [PORT_SPAN]=100             # how many ports above PORT may be handed out
-  [AUTH]=auto                 # auto (key unless bound to loopback) | key | none
+  [AUTH]=key                  # key (every client, also on this computer) | auto (key unless bound to loopback) | none
   [ALLOW_INSECURE]=0          # 1 = allow a non-loopback bind without authentication
   [CTX]=32768                 # context per model (capped at what the model supports), fit, or auto
   [MAX_MODELS]=0              # models running at once; 0 = as many as fit
@@ -749,12 +772,12 @@ declare -A CFG=(
   [LLAMA_SOURCE]=managed      # managed: llmserver's own copy in LLMSERVER_HOME; system: from PATH; or the program's path or folder
   [VLLM_SOURCE]=managed
   [OLLAMA_SOURCE]=managed
-  [LLAMA_BUILD]=auto          # auto | cpu | vulkan | cuda-12 | cuda-13 (managed llama.cpp)
+  [LLAMA_BUILD]=auto          # auto | cpu | vulkan | cuda-12.8 | cuda-13.4 (managed llama.cpp)
   [AUTO_INSTALL]=on           # on: install the small Python runtime on first use; off: only on 'install'
   [VRAM_GUARD]=enforce        # off | warn | enforce (refuse what will not run) | strict
   [VRAM_RESERVE_MB]=512       # headroom kept free on top of the estimate
   [VERIFY]=require            # require | off  (content-hash check after a download; strict requires it)
-  [SECURITY]=standard         # standard | strict: how the security checks treat unknowns (see 'llmserver trust')
+  [SECURITY]=strict           # strict | standard: how the security checks treat unknowns (see 'llmserver trust')
   [ALLOW_PICKLE]=off          # on: allow vLLM repositories that have only pickle weights (never under strict)
   [LOCK_MODELS]=off           # off | ask | on: write the checked commit into the menu entry (repo@commit)
   [SKILLS]=ask                # ask | on | off: setup offers (ask), installs (on) or skips (off) the llmserver and hf-cli skills
@@ -762,7 +785,7 @@ declare -A CFG=(
   [SKILLSPECTOR]=auto         # auto: check marketplace skills with NVIDIA SkillSpector when it is on PATH; off; or its full path
   [SKILLS_REVIEW]=off         # off | MODEL: SkillSpector's LLM review runs on this model through the gateway (never a cloud service)
   [TRUST_SIGNERS]=""          # ssh allowed_signers file: bundles must be signed by one of its keys (needed with strict)
-  [SANDBOX]=auto              # auto: run engines in a bubblewrap sandbox when bwrap works here; on: required; off
+  [SANDBOX]=on                # on: engines run only in a bubblewrap sandbox; auto: when bwrap works here; off
   [GATEWAY_HOST]=127.0.0.1    # the gateway: one OpenAI-compatible address for every running model
   [GATEWAY_PORT]=8000
   [GATEWAY_AUTOLOAD]=off      # on: a request for a checked menu model that is not running starts it
@@ -798,7 +821,7 @@ readonly CFG_ORDER=(ENGINES DEFAULT_ENGINE HOST PORT PORT_SPAN AUTH ALLOW_INSECU
   SECURITY ALLOW_PICKLE LOCK_MODELS SKILLS SCANNERS SKILLSPECTOR SKILLS_REVIEW TRUST_SIGNERS SANDBOX GATEWAY_HOST GATEWAY_PORT GATEWAY_AUTOLOAD GATEWAY_IDLE_STOP WEBUI WEBUI_HOST WEBUI_PORT WEBUI_AUTH WEBUI_TLS_CERT WEBUI_TLS_KEY WEBUI_RAG WEBUI_RERANKER WEBUI_SEARCH WEBUI_SEARCH_PORT WEBUI_TERMINAL WEBUI_TERMINAL_PORT
   LLAMA_VERSION OLLAMA_VERSION VLLM_VERSION WEBUI_VERSION WEBUI_TERMINAL_VERSION)
 readonly PATH_KEYS=(MODEL_STORE SYSFS PROCFS DEVFS OLLAMA_REGISTRY SYS_ENV_FILE
-  HOME GITHUB GITHUB_API PYPI VLLM_ROCM_INDEX FLASHINFER_INDEX SECURITY_FLOOR SKILLS_MIRROR SANDBOX_RW)
+  HOME GITHUB GITHUB_API PYPI VLLM_ROCM_INDEX FLASHINFER_INDEX SECURITY_FLOOR SKILLS_MIRROR SANDBOX_RW YARA_RULES ENGINE_SECRETS)
 have_config=0
 load_config() {
   local key n
@@ -824,8 +847,10 @@ env_val() {  # value -> a form safe for the settings file
 write_env_file() {  # write llmserver.env from CFG, keeping any engine variables already in it
   local tmp=$env_file.tmp.$$ keep=""
   mkdir -p "${env_file%/*}"
+  local paths=""
   if [[ -r $env_file ]]; then
     keep=$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=' "$env_file" | grep -vE '^[[:space:]]*(export[[:space:]]+)?LLMSERVER_' || true)
+    paths=$(grep -E "^[[:space:]]*(export[[:space:]]+)?LLMSERVER_($(IFS='|'; echo "${PATH_KEYS[*]}"))[[:space:]]*=" "$env_file" || true)
   fi
   (umask 077; {
     cat <<HDR
@@ -867,12 +892,16 @@ LLMSERVER_GPUS=$(env_val "${CFG[GPUS]}")
 LLMSERVER_LLAMA_SOURCE=$(env_val "${CFG[LLAMA_SOURCE]}")
 LLMSERVER_VLLM_SOURCE=$(env_val "${CFG[VLLM_SOURCE]}")
 LLMSERVER_OLLAMA_SOURCE=$(env_val "${CFG[OLLAMA_SOURCE]}")
-# llama.cpp build: auto (picked from the GPUs and driver) | cpu | vulkan | cuda-12 | cuda-13
+# llama.cpp build: auto (picked from the GPUs and driver) | cpu | vulkan | cuda-12.8 | cuda-13.4
 LLMSERVER_LLAMA_BUILD=$(env_val "${CFG[LLAMA_BUILD]}")
 # on: install the small Python runtime (uv, Python, helper) automatically when first needed
 LLMSERVER_AUTO_INSTALL=$(env_val "${CFG[AUTO_INSTALL]}")
 # LLMSERVER_GITHUB=https://github.com        (a mirror works: every file is checked against its pinned SHA-256)
 # LLMSERVER_PYPI=https://pypi.org            (a Python package mirror; hashes are still enforced)
+# LLMSERVER_YARA_RULES=/etc/llmserver/yara   (the default: YARA rules, a file or a folder, run on downloaded
+#                                             code and text; used when it holds .yar files; off = none)
+# LLMSERVER_ENGINE_SECRETS=NAME ...          (secret-looking variables from this file that engines may get;
+#                                             by default no token, key or password here reaches an engine)
 
 ## Versions ('$PROG upgrade' moves to them; '$PROG versions' shows what is installed)
 # Empty = the version this llmserver pins (or a newer one recorded by 'upgrade --latest').
@@ -895,7 +924,8 @@ LLMSERVER_WEBUI_TERMINAL_VERSION=$(env_val "${CFG[WEBUI_TERMINAL_VERSION]}")
 LLMSERVER_HOST=$(env_val "${CFG[HOST]}")
 LLMSERVER_PORT=$(env_val "${CFG[PORT]}")
 LLMSERVER_PORT_SPAN=$(env_val "${CFG[PORT_SPAN]}")
-# auto (API key unless bound to loopback) | key (always) | none. llama.cpp and vLLM only
+# key (always, also for clients on this computer) | auto (API key unless bound to loopback) | none.
+# llama.cpp, vLLM and the gateway; Ollama cannot check a key
 LLMSERVER_AUTH=$(env_val "${CFG[AUTH]}")
 # 1 = allow a non-loopback bind without authentication
 LLMSERVER_ALLOW_INSECURE=$(env_val "${CFG[ALLOW_INSECURE]}")
@@ -956,6 +986,24 @@ LLMSERVER_STOP_TIMEOUT=$(env_val "${CFG[STOP_TIMEOUT]}")
 LLMSERVER_LOG_LEVEL=$(env_val "${CFG[LOG_LEVEL]}")
 LLMSERVER_LOG_MAX_MB=$(env_val "${CFG[LOG_MAX_MB]}")
 
+## Security checks and the sandbox ('$PROG trust' explains the checks)
+# strict (default): every model needs '$PROG trust approve' and unknowns are refused | standard
+LLMSERVER_SECURITY=$(env_val "${CFG[SECURITY]}")
+# on (default): engines and Open WebUI run only in a bubblewrap sandbox | auto: when it works here | off
+LLMSERVER_SANDBOX=$(env_val "${CFG[SANDBOX]}")
+# auto: also run clamscan, modelscan and gitleaks when they are on PATH | off
+LLMSERVER_SCANNERS=$(env_val "${CFG[SCANNERS]}")
+# on: allow vLLM repositories that have only pickle weights (never with strict) | off
+LLMSERVER_ALLOW_PICKLE=$(env_val "${CFG[ALLOW_PICKLE]}")
+# off | ask | on: write the checked commit into the menu entry (repo@commit)
+LLMSERVER_LOCK_MODELS=$(env_val "${CFG[LOCK_MODELS]}")
+# ssh allowed_signers file: bundles must be signed by one of its keys (needed with strict)
+LLMSERVER_TRUST_SIGNERS=$(env_val "${CFG[TRUST_SIGNERS]}")
+# Skills: ask | on | off; SkillSpector: auto | off | its path; its LLM review: off | MODEL
+LLMSERVER_SKILLS=$(env_val "${CFG[SKILLS]}")
+LLMSERVER_SKILLSPECTOR=$(env_val "${CFG[SKILLSPECTOR]}")
+LLMSERVER_SKILLS_REVIEW=$(env_val "${CFG[SKILLS_REVIEW]}")
+
 ## Model files: shared (the usual Hugging Face and Ollama caches, used by other tools too) or
 ## private (inside $lhome/models)
 # LLMSERVER_MODEL_STORE=shared
@@ -968,6 +1016,7 @@ LLMSERVER_LOG_MAX_MB=$(env_val "${CFG[LOG_MAX_MB]}")
 # ROCM_PATH=           # ROCm installation (default /opt/rocm)
 # Note: llmserver sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES per model; use LLMSERVER_GPUS instead.
 HDR
+    if [[ -n $paths ]]; then printf '\n## Set by you: paths, mirrors and checks\n%s\n' "$paths"; fi
     if [[ -n $keep ]]; then printf '%s\n' "$keep"; fi
   } > "$tmp") && mv -f -- "$tmp" "$env_file"
   note "wrote the settings file $env_file"
@@ -1035,8 +1084,12 @@ validate_config() {
   [[ $SEC_LEVEL == strict && ${CFG[VERIFY]} == off ]] && die "LLMSERVER_VERIFY=off is not allowed with SECURITY=strict"
   [[ ${CFG[NUMA]} =~ ^(auto|off)$ ]] || die "LLMSERVER_NUMA must be 'auto' or 'off'"
   [[ ${CFG[TUNING]} =~ ^(on|off)$ ]] || die "LLMSERVER_TUNING must be 'on' or 'off'"
-  [[ ${CFG[LLAMA_BUILD]} =~ ^(auto|cpu|vulkan|cuda-1[23](\.[0-9]+)?)$ ]] || die "LLMSERVER_LLAMA_BUILD must be auto, cpu, vulkan, cuda-12 or cuda-13 (the release's newest CUDA build of that major version)"
+  [[ ${CFG[LLAMA_BUILD]} =~ ^(auto|cpu|vulkan|cuda-12\.8|cuda-13\.4)$ ]] || die "LLMSERVER_LLAMA_BUILD must be auto, cpu, vulkan, cuda-12.8 or cuda-13.4"
   [[ ${CFG[AUTO_INSTALL]} =~ ^(on|off)$ ]] || die "LLMSERVER_AUTO_INSTALL must be 'on' or 'off'"
+  e=$(setting LLMSERVER_YARA_RULES "$YARA_DEFAULT")
+  [[ -z $e || $e == off || $e == "$YARA_DEFAULT" || ( $e == /* && -e $e ) ]] || die "LLMSERVER_YARA_RULES must be off, or the absolute path of a YARA rule file or folder that exists, got '$e'"
+  e=$(setting LLMSERVER_ENGINE_SECRETS "")
+  [[ $e =~ ^[A-Za-z_][A-Za-z0-9_]*([[:space:]]+[A-Za-z_][A-Za-z0-9_]*)*$ || -z ${e//[[:space:]]/} ]] || die "LLMSERVER_ENGINE_SECRETS takes variable names separated by spaces, got '$e'"
   [[ ${CFG[LLAMA_VERSION]} =~ ^(b?[0-9]{1,6})?$ ]] || die "LLMSERVER_LLAMA_VERSION must be a llama.cpp release such as b11798 (empty = the pinned one), got '${CFG[LLAMA_VERSION]}'"
   [[ ${CFG[OLLAMA_VERSION]} =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?)?$ ]] || die "LLMSERVER_OLLAMA_VERSION must be an Ollama release such as v0.40.7 (empty = the pinned one), got '${CFG[OLLAMA_VERSION]}'"
   for e in VLLM_VERSION WEBUI_VERSION WEBUI_TERMINAL_VERSION; do
@@ -1095,7 +1148,6 @@ declare -A PIN=(
   [webui]=0.12.3              # optional: Open WebUI, for 'llmserver webui' (Python 3.11-3.12; installed only on request)
   [searxng]=81371861f67226091d1c4df2e3908a11d3b54eb9   # optional: SearXNG (a commit; it has no releases), for web search in Open WebUI
   [open_terminal]=0.17.20     # optional: Open Terminal, for Open WebUI's terminal (installed with Open WebUI unless webui_terminal is off)
-  [skillspector]=c323ad4c43e3c8f2de051572cc25b2711d11e648   # NVIDIA SkillSpector v2.13.7 (a commit: it is not on PyPI); installed with the runtime unless skillspector is off
 )
 declare -A PIN_SHA=(  # file name -> sha256, from the projects' release files
   [uv-x86_64-unknown-linux-musl.tar.gz]=28d4385f9f9d1d1c7654d85b3855e0e2615b2f6cc13136a2edff858bbdc16ff1
@@ -1116,8 +1168,8 @@ declare -A PIN_SHA=(  # file name -> sha256, from the projects' release files
 )
 declare -A PIN_SIZE=(  # MB, for the install plan
   [uv]=18 [python_helper]=35 [python_engine]=35 [helper]=25
-  [llama:cpu]=22 [llama:vulkan]=35 [llama:cuda-12]=772 [llama:cuda-13]=600
-  [ollama:base]=1550 [ollama:rocm]=1050 [vllm:cuda]=10500 [vllm:rocm]=14000 [garak]=1700 [webui]=2500 [searxng]=150 [open_terminal]=80 [rerank_fast]=91 [rerank_best]=640 [skillspector]=250
+  [llama:cpu]=22 [llama:vulkan]=35 [llama:cuda-12.8]=772 [llama:cuda-13.4]=600
+  [ollama:base]=1550 [ollama:rocm]=1050 [vllm:cuda]=10500 [vllm:rocm]=14000 [garak]=1700 [webui]=2500 [searxng]=150 [open_terminal]=80 [rerank_fast]=91 [rerank_best]=640
 )
 # llmserver's own Python packages, locked with hashes (uv pip compile --generate-hashes --universal)
 read -r -d '' HELPER_LOCK <<'LOCK' || true
@@ -1467,39 +1519,18 @@ comp_activate() {  # component staged-dir final-name: move into place, make it c
   ln -sfn -- "$id" "$root/current.new.$$" && mv -Tf -- "$root/current.new.$$" "$root/current"
   comp_prune "$1"
 }
-comp_in_use() {  # build-dir -> does anything running still use it?
-  # /proc/PID/exe alone is not enough: a venv's bin/python is a link to uv's managed Python, so a vLLM
-  # server's program lies outside its build. Its libraries and modules are mapped from the build, though,
-  # and its command line names it. A server recorded with BUILD= (from its start) counts while it lives.
-  local d=$1 r p f a=() x
-  r=$(readlink -f -- "$d" 2>/dev/null) || r=$d   # /proc shows real paths: LLMSERVER_HOME may be a link
-  for p in /proc/[0-9]*; do
-    x=$(readlink "$p/exe" 2>/dev/null) || x=""
-    [[ -n $x && ( $x == "$d"/* || $x == "$r"/* ) ]] && return 0
-    grep -qsF -e "$d/" -e "$r/" -- "$p/maps" 2>/dev/null && return 0
-    mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue
-    for x in "${a[@]}"; do [[ $x == "$d"/* || $x == "$r"/* ]] && return 0; done
-  done
-  for f in "$run_dir"/*.state; do
-    [[ -e $f ]] || continue
-    grep -qxF -e "BUILD=$d" -e "BUILD=$r" -- "$f" 2>/dev/null || continue
-    ( load_rec "$f" && [[ -n ${ST[PID]-} ]] && pid_alive "${ST[PID]}" && [[ $(pid_starttime "${ST[PID]}") == "${ST[STARTTIME]-}" ]] ) && return 0
-  done
-  return 1
-}
-engine_build() {  # engine -> the real folder of the managed build a start uses now (nothing for your own engine)
-  [[ $(engine_source "$1") == managed ]] || return 0
-  comp_current "$1" || true
-}
-comp_prune() {  # keep current and previous, and any build a running model still uses
-  local root d cur prev
+comp_prune() {  # keep current and previous, and any version a running model still uses
+  local root d keep cur prev f
   root=$(comp_root "$1")
   cur=$(readlink -- "$root/current" 2>/dev/null || true) prev=$(readlink -- "$root/previous" 2>/dev/null || true)
   for d in "$root"/*/; do
     d=${d%/}; [[ -L $d ]] && continue
-    [[ ${d##*/} == "$cur" || ${d##*/} == "$prev" ]] && continue
-    if comp_in_use "$d"; then note "kept the old $1 build ${d##*/}: a running server still uses it"; continue; fi
-    rm -rf -- "$d"; note "removed the old $1 build ${d##*/}"
+    keep=0
+    [[ ${d##*/} == "$cur" || ${d##*/} == "$prev" ]] && keep=1
+    if ((!keep)); then   # in use by a running server?
+      for f in /proc/[0-9]*/exe; do [[ $(readlink "$f" 2>/dev/null) == "$d"/* ]] && { keep=1; break; }; done
+    fi
+    ((keep)) || { rm -rf -- "$d"; note "removed the old $1 build ${d##*/}"; }
   done
   return 0
 }
@@ -1564,32 +1595,7 @@ runtime_ready() {  # make sure the helper exists; installs it on first use unles
   ( install_runtime ) || { warn "could not install llmserver's Python runtime; models cannot be sized until '$PROG install runtime' succeeds"; return 1; }
 }
 
-llama_variant() {  # the llama.cpp build for this machine: cuda-13.N | cuda-12.N | vulkan | cpu
-  # llama.cpp moves its CUDA builds along (13.4 -> 13.5 ...): the exact one comes from the release's own
-  # file list (the digests in the pins); before those are known, the family alone (cuda-13) is printed
-  local fam a v k vs=() known=0
-  fam=$(llama_family)
-  [[ $fam == cuda-* ]] || { echo "$fam"; return; }
-  a=$(arch_of llama) || { echo "$fam"; return; }
-  v=$(pin llama)
-  for k in "${!PIN_SHA[@]}" "${!PINL[@]}"; do
-    k=${k#sha:}
-    [[ $k == "llama-$v-bin-"* ]] && known=1
-    [[ $k =~ ^llama-$v-bin-ubuntu-(cuda-[0-9]+\.[0-9]+)-$a\.tar\.gz$ ]] && vs+=("${BASH_REMATCH[1]}")
-  done
-  k=$(printf '%s\n' "${vs[@]}" | grep -E "^${fam%%.*}\." | sort -V | tail -n 1)
-  [[ -n $k ]] && { echo "$k"; return; }
-  if ((known)); then   # the release is known and has no build of that family: the older CUDA, else Vulkan
-    v=${NV_DRIVER%%.*}; [[ $v =~ ^[0-9]+$ ]] || v=0
-    if [[ ${fam%%.*} == cuda-13 && $a == x64 ]] && ((v >= 570)); then
-      k=$(printf '%s\n' "${vs[@]}" | grep -E '^cuda-12\.' | sort -V | tail -n 1)
-      [[ -n $k ]] && { echo "$k"; return; }
-    fi
-    echo vulkan; return
-  fi
-  echo "${fam%%.*}"
-}
-llama_family() {  # cuda-13 | cuda-12 | vulkan | cpu (LLMSERVER_LLAMA_BUILD, or picked from the GPUs and driver)
+llama_variant() {  # the llama.cpp build for this machine: cuda-13.4 | cuda-12.8 | vulkan | cpu
   local want=${CFG[LLAMA_BUILD]} i nv=0 amd=0 mincc="" drv
   detect_hw
   for i in "${!G_VENDOR[@]}"; do
@@ -1597,11 +1603,11 @@ llama_family() {  # cuda-13 | cuda-12 | vulkan | cpu (LLMSERVER_LLAMA_BUILD, or 
     if [[ ${G_VENDOR[i]} == nvidia ]]; then nv=1; [[ -z $mincc ]] || ! ver_ge "${G_CAP[i]:-0}" "$mincc" && mincc=${G_CAP[i]:-0}
     else amd=1; fi
   done
-  if [[ $want != auto ]]; then echo "${want%%.*}"; return; fi
+  if [[ $want != auto ]]; then echo "$want"; return; fi
   drv=${NV_DRIVER%%.*}
   if ((nv && !amd)) && [[ $drv =~ ^[0-9]+$ ]]; then
-    if ((drv >= 580)) && ver_ge "${mincc:-0}" 7.5; then echo cuda-13; return; fi
-    if ((drv >= 570)) && [[ $(arch_of llama) == x64 ]]; then echo cuda-12; return; fi
+    if ((drv >= 580)) && ver_ge "${mincc:-0}" 7.5; then echo cuda-13.4; return; fi
+    if ((drv >= 570)) && [[ $(arch_of llama) == x64 ]]; then echo cuda-12.8; return; fi
   fi
   if ((nv || amd)); then echo vulkan; else echo cpu; fi
 }
@@ -1613,7 +1619,6 @@ install_llama() {
   local var ver f st top need id cr
   install_runtime
   var=$(llama_variant); ver=$(pin llama)
-  [[ $var =~ ^cuda-[0-9]+$ ]] && die "llama.cpp $ver: the SHA-256 digests of its $var build are not known, so it cannot be verified; '$PROG upgrade llama --latest' fetches the newest release's, or 'llmserver config set llama_build vulkan'"
   f=$(llama_asset "$var") || die "llama.cpp publishes no Linux build for $(uname -m)"
   need=2.35; [[ $var == cuda-* ]] && need=2.39
   ver_ge "$(glibc_ver)" "$need" || die "the $var build of llama.cpp needs glibc $need or newer (this system has $(glibc_ver)); to use a llama.cpp you built: '$PROG config set llama_source system'"
@@ -1792,11 +1797,11 @@ install_targets() {  # words -> list of components (runtime first)
   local w out=(runtime)
   for w in "$@"; do
     case $w in
-      all) out+=(llama ollama vllm); skillspector_enabled && out+=(skillspector) ;;
+      all) out+=(llama ollama vllm) ;;
       runtime) ;;
       llama|llama.cpp) out+=(llama) ;; ollama) out+=(ollama) ;; vllm) out+=(vllm) ;; webui|open-webui) out+=(webui) ;; searxng|search) out+=(searxng) ;;
-      terminal|open-terminal) out+=(terminal) ;; skillspector) out+=(skillspector) ;;
-      *) die "unknown component '$w': runtime, llama, ollama, vllm, all (the engines and SkillSpector), webui, searxng, terminal or skillspector" ;;
+      terminal|open-terminal) out+=(terminal) ;;
+      *) die "unknown component '$w': runtime, llama, ollama, vllm, all (the engines), webui, searxng or terminal" ;;
     esac
   done
   printf '%s\n' "${out[@]}" | awk '!seen[$0]++'
@@ -1805,13 +1810,12 @@ plan_line() {  # component -> "what, size" for the plan
   local v
   case $1 in
     runtime) echo "runtime: uv $(pin uv) and Python $(pin python_helper) with llmserver's helper packages (about $((PIN_SIZE[uv] + PIN_SIZE[python_helper] + PIN_SIZE[helper])) MB)" ;;
-    llama) v=$(llama_variant); echo "llama.cpp $(pin llama), $v build (about ${PIN_SIZE[llama:${v%%.*}]:-40} MB)" ;;
+    llama) v=$(llama_variant); echo "llama.cpp $(pin llama), $v build (about ${PIN_SIZE[llama:$v]:-40} MB)" ;;
     ollama) v=$(ollama_variant); local mb=${PIN_SIZE[ollama:base]}; local extra=${PIN_SIZE[ollama:rocm]}; [[ $v == rocm ]] && mb=$((mb + extra))
       echo "Ollama $(pin ollama)$([[ $v == rocm ]] && echo ' + ROCm libraries' || true) (about $mb MB)" ;;
     webui) echo "Open WebUI $(pin webui): a web chat for people on the network, with Python $(pin python_engine) and CPU PyTorch (about $((PIN_SIZE[webui] / 1000)) GB), and its document models: embeddings and the reranker (about $((PIN_SIZE[rerank_fast] + 90)) MB)$([[ ${CFG[WEBUI_SEARCH]} == on ]] && echo "; SearXNG for web search (about ${PIN_SIZE[searxng]} MB)")$([[ ${CFG[WEBUI_TERMINAL]} != off ]] && echo "; Open Terminal $(pin open_terminal) for its terminal (about ${PIN_SIZE[open_terminal]} MB)")" ;;
     terminal) echo "Open Terminal $(pin open_terminal): a terminal and file browser in Open WebUI, where models run commands, with Python $(pin python_engine) (about ${PIN_SIZE[open_terminal]} MB)" ;;
     searxng) echo "SearXNG ${PIN[searxng]:0:12}: private web search for Open WebUI, with Python $(pin python_engine) (about ${PIN_SIZE[searxng]} MB)" ;;
-    skillspector) echo "NVIDIA SkillSpector $SKILLSPECTOR_VERSION (${PIN[skillspector]:0:12}): deep checks for marketplace skills, with Python $(pin python_engine) (about ${PIN_SIZE[skillspector]} MB)" ;;
     vllm) v=$(vllm_variant); if [[ $v == none ]]; then echo "vLLM: not available here (needs an NVIDIA GPU, or AMD on x86-64)"; else local gb=${PIN_SIZE[vllm:$v]}; echo "vLLM $(pin vllm) for $v, with Python $(pin python_engine) and its own PyTorch (about $((gb / 1000)) GB)"; fi ;;
   esac
 }
@@ -1831,7 +1835,7 @@ cmd_install() {  # [component...]
   fi
   install_lock
   for c in "${targets[@]}"; do
-    case $c in runtime) install_runtime ;; llama) pins_resolve llama; install_llama ;; ollama) pins_resolve ollama; install_ollama ;; webui) install_webui ;; searxng) install_searxng ;; terminal) install_terminal ;; skillspector) install_skillspector ;; vllm) [[ $(vllm_variant) == none ]] && { warn "skipping vLLM: $(plan_line vllm | sed 's/^vLLM: //')"; continue; }; pins_resolve vllm; install_vllm ;; esac
+    case $c in runtime) install_runtime ;; llama) pins_resolve llama; install_llama ;; ollama) pins_resolve ollama; install_ollama ;; webui) install_webui ;; searxng) install_searxng ;; terminal) install_terminal ;; vllm) [[ $(vllm_variant) == none ]] && { warn "skipping vLLM: $(plan_line vllm | sed 's/^vLLM: //')"; continue; }; pins_resolve vllm; install_vllm ;; esac
   done
   rm -rf -- "$lhome"/tmp/* 2>/dev/null || true
   info "${C_B}installed${C_0}; '$PROG versions' lists what is installed"
@@ -1854,23 +1858,6 @@ gh_release() {  # owner/repo [tag] -> the tag, then "name sha256" per asset (Git
   py=$(helper_python) || die "the helper Python is needed; run '$PROG install runtime'"
   curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 -H 'Accept: application/vnd.github+json' "$url" |
     "$py" -I -c 'import json,sys; r=json.load(sys.stdin); print(r["tag_name"]); [print(a["name"], (a.get("digest") or "").removeprefix("sha256:")) for a in r.get("assets", [])]' 2>/dev/null
-}
-gh_release_newest() {  # owner/repo tag-regex -> like gh_release, for the newest release whose tag matches and
-  # that has Linux files with digests. GitHub's "latest" label can sit on a release that is not a build
-  # (llama.cpp's v1.0.0 holds only a text file), so the label is not followed. llama.cpp marks its bNNNNN
-  # builds as pre-releases, so the tag pattern, not that mark, says which releases count.
-  local py
-  py=$(helper_python) || die "the helper Python is needed; run '$PROG install runtime'"
-  curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 -H 'Accept: application/vnd.github+json' "$GH_API/repos/$1/releases?per_page=30" |
-    "$py" -I -c '
-import json, re, sys
-rx = re.compile(sys.argv[1])
-for r in json.load(sys.stdin):
-    if r.get("draft") or not rx.fullmatch(r.get("tag_name", "")): continue
-    a = r.get("assets", [])
-    if not any(("linux" in x["name"] or "ubuntu" in x["name"]) and x.get("digest") for x in a): continue
-    print(r["tag_name"]); [print(x["name"], (x.get("digest") or "").removeprefix("sha256:")) for x in a]
-    break' "$2" 2>/dev/null
 }
 # A version from LLMSERVER_*_VERSION that is not the pin needs facts the script does not carry: the
 # SHA-256 digests GitHub publishes for the llama.cpp and Ollama release files, and the ROCm wheel tag
@@ -1914,12 +1901,6 @@ pins_resolve() {  # component
     *) return 0 ;;
   esac
   ((${#lines[@]})) && pins_save "${lines[@]}"
-  if [[ $c == llama ]]; then   # with the release's file list known, the CUDA build is the one it ships
-    var=$(llama_variant); f=$(llama_asset "$var") || return 0
-    missing=("$f"); [[ $var == cuda-* ]] && missing+=("cudart-$f")
-    [[ $var =~ ^cuda-[0-9]+$ ]] && die "the llama release $v has no Linux $var build with SHA-256 digests; choose another release, 'llmserver config set llama_build vulkan', or '$PROG config unset ${s,,}'"
-    [[ $var == vulkan && ${CFG[LLAMA_BUILD]} != vulkan && $(llama_family) == cuda-* ]] && warn "the llama release $v has no CUDA build for this machine; using its Vulkan build"
-  fi
   if [[ $c != vllm ]]; then
     for f in "${missing[@]}"; do
       [[ -n $(pin_sha "$([[ $c == ollama ]] && echo "$f@$v" || echo "$f")") ]] ||
@@ -1945,9 +1926,7 @@ latest_of() {  # component -> LT_TAG (newest upstream), LT_LINES (what pins.loca
   case $c in
     llama|ollama|runtime)
       case $c in llama) repo=ggml-org/llama.cpp ;; ollama) repo=ollama/ollama ;; *) repo=astral-sh/uv ;; esac
-      if [[ $c == llama ]]; then out=$(gh_release_newest "$repo" 'b[0-9]+' 2>/dev/null) || true
-      else out=$(gh_release "$repo" 2>/dev/null) || true; fi
-      [[ -n $out ]] || { LT_ERR="could not ask GitHub for the latest $repo release"; return 1; }
+      out=$(gh_release "$repo" 2>/dev/null) && [[ -n $out ]] || { LT_ERR="could not ask GitHub for the latest $repo release"; return 1; }
       LT_TAG=${out%%$'\n'*}
       [[ $LT_TAG =~ ^[A-Za-z0-9._+-]+$ ]] || { LT_TAG="" LT_ERR="GitHub gave an unexpected tag for $repo"; return 1; }
       while read -r name sha; do
@@ -1980,10 +1959,9 @@ cmd_upgrade() {  # [component] [--latest]
       for k in llama ollama vllm; do [[ $(engine_source "$k") == managed ]] && comp_meta "$k" && comps+=("$k"); done
       compgen -G "$lhome/tools/open-webui/*/bin/open-webui" >/dev/null && comps+=(webui)
       compgen -G "$lhome/tools/searxng/*/venv" >/dev/null && comps+=(searxng)
-      compgen -G "$lhome/tools/open-terminal/*/bin/open-terminal" >/dev/null && comps+=(terminal)
-      compgen -G "$lhome/tools/skillspector/*/bin/skillspector" >/dev/null && comps+=(skillspector) ;;
-    llama.cpp) comps=(llama) ;; open-terminal) comps=(terminal) ;; runtime|llama|ollama|vllm|webui|searxng|terminal|skillspector) comps=("$c") ;;
-    *) die "unknown component '$c': runtime, llama, ollama, vllm, webui, searxng, terminal or skillspector" ;;
+      compgen -G "$lhome/tools/open-terminal/*/bin/open-terminal" >/dev/null && comps+=(terminal) ;;
+    llama.cpp) comps=(llama) ;; open-terminal) comps=(terminal) ;; runtime|llama|ollama|vllm|webui|searxng|terminal) comps=("$c") ;;
+    *) die "unknown component '$c': runtime, llama, ollama, vllm, webui, searxng or terminal" ;;
   esac
   if ((opt_latest)); then
     if ((dry)); then   # a dry run asks upstream, but installs nothing and writes no pins
@@ -1995,7 +1973,7 @@ cmd_upgrade() {  # [component] [--latest]
         info "$c: LLMSERVER_$k=${CFG[$k]} is set and wins over --latest; '$PROG config unset ${k,,}' to follow the latest release"
         continue
       fi
-      if [[ $c == searxng || $c == skillspector ]]; then info "$c stays at the commit this llmserver pins (${PIN[$c]:0:12}); a new llmserver release brings a new pin"; continue; fi
+      if [[ $c == searxng ]]; then info "searxng stays at the commit this llmserver pins (${PIN[searxng]:0:12}); a new llmserver release brings a new pin"; continue; fi
       latest_of "$c" || die "$LT_ERR"
       [[ -z $LT_ERR ]] || die "$LT_ERR; staying on $(pin "$pn")"
       if [[ $c == webui || $c == terminal ]] && [[ $LT_TAG != "${PIN[$pn]}" ]]; then
@@ -2023,7 +2001,6 @@ tool_versions() {  # webui | terminal | searxng -> the versions installed in too
     webui) for d in "$lhome/tools/open-webui"/*/; do [[ -x ${d}bin/open-webui ]] && basename -- "$d"; done ;;
     terminal) for d in "$lhome/tools/open-terminal"/*/; do [[ -x ${d}bin/open-terminal ]] && basename -- "$d"; done ;;
     searxng) for d in "$lhome/tools/searxng"/*/; do [[ -x ${d}venv/bin/granian ]] && basename -- "$d"; done ;;
-    skillspector) for d in "$lhome/tools/skillspector"/*/; do [[ -x ${d}bin/skillspector ]] && basename -- "$d"; done ;;
   esac
   return 0
 }
@@ -2102,11 +2079,10 @@ cmd_versions() {  # [--json]
     fi
   done
   local label want dir
-  for c in webui searxng terminal skillspector; do
+  for c in webui searxng terminal; do
     case $c in
       webui) label="(Open WebUI; '$PROG webui status')" want=$(pin webui) dir=$lhome/tools/open-webui ;;
       searxng) label="(web search for Open WebUI)" want=${PIN[searxng]:0:12} dir=$lhome/tools/searxng ;;
-      skillspector) label="(NVIDIA SkillSpector $SKILLSPECTOR_VERSION, checks marketplace skills)" want=${PIN[skillspector]:0:12} dir=$lhome/tools/skillspector ;;
       terminal) label="(Open Terminal for Open WebUI)" want=$(pin open_terminal) dir=$lhome/tools/open-terminal ;;
     esac
     while IFS= read -r v; do
@@ -2623,7 +2599,7 @@ trustpy() {  # the gate's helper, on llmserver's own Python
   py_env env T_HUB="$hub" T_RECDIR="$trust_rec_dir" T_LEVEL="$SEC_LEVEL" T_VERIFY="${CFG[VERIFY]}" T_REF="$TP_REF" T_REFNAME="$TP_REFNAME" \
     T_ACCEPT="$TP_ACCEPT" T_RC_OK="$TP_RCOK" T_APPROVE="$TP_APPROVE" T_MANIFEST="$TP_MANIFEST" T_OUT="$TP_OUT" \
     T_SKILLS_MIRROR="$(setting LLMSERVER_SKILLS_MIRROR "")" T_CACHE="$trust_dir/cache" T_GH_API="$GH_API" \
-    T_SCANNERS="${CFG[SCANNERS]}" T_PYPI="$PYPI" T_SKILLSPECTOR="$(skillspector_want)" \
+    T_SCANNERS="${CFG[SCANNERS]}" T_PYPI="$PYPI" T_SKILLSPECTOR="${CFG[SKILLSPECTOR]}" T_YARA_RULES="$(yara_rules)" \
     T_REVIEW_MODEL="$TP_REVIEW_MODEL" T_REVIEW_URL="$TP_REVIEW_URL" T_REVIEW_KEY="$TP_REVIEW_KEY" T_REVIEW_ERR="$TP_REVIEW_ERR" \
     T_ALLOW_PICKLE="$([[ ${CFG[ALLOW_PICKLE]} == on ]] && echo 1 || echo 0)" T_ATTACHED="$( [[ -n ${CFG[OLLAMA_ATTACH]} ]] && echo 1 || echo 0)" \
     "$py" -I - "$@" <<'TRUSTPY'
@@ -2731,6 +2707,9 @@ RULES = {
     'M-SKIPPED': ('note', 'note', 'no'), 'M-GATED': ('note', 'note', 'no'), 'M-NO-HASH': ('note', 'block', 'no'),
     'M-FORMAT': ('block', 'block', 'no'), 'M-HASH': ('block', 'block', 'no'), 'M-DIGEST': ('block', 'block', 'no'),
     'M-LOCAL-FILE': ('ask', 'ask', 'risk'),   # strict needs 'trust approve' for every model anyway
+    'M-CONFIG-INVALID': ('block', 'block', 'no'), 'M-CODE-EXFIL': ('block', 'block', 'no'),
+    'M-CODE-RISK': ('ask', 'block', 'risk'), 'M-TEMPLATE': ('block', 'block', 'risk'),
+    'M-NEW-SOURCE': ('ask', 'block', 'risk'),
 }
 def finding(P, rid, msg, path=None):
     std, strict, ov = RULES[rid]
@@ -2940,6 +2919,198 @@ def plan_file(engine, path):
     finding(P, 'M-LOCAL-FILE', 'a file on this computer, not from Hugging Face, so there are no scan results; llmserver checks that it is a GGUF, records its SHA-256 and runs the local scanners')
     return P
 
+# ---- content checks: configs, chat templates and code, read before anything is downloaded ----
+# A loader runs a repository's code when a config maps a class to it (auto_map), and a template
+# engine runs a chat template; both happen before any weight is read. These checks look for what
+# malicious repositories on the Hub have used: code that harvests the environment and uploads it
+# to the attacker's own Hub repository (huggingface.co is rarely blocked), embedded write tokens,
+# template sandbox escapes, and a config.json broken on purpose so that scanners and loaders never
+# see its auto_map. They are patterns, so they find known tricks, not every possible one.
+CONFIGS = ('config.json', 'tokenizer_config.json', 'processor_config.json', 'preprocessor_config.json',
+           'generation_config.json', 'chat_template.json', 'video_preprocessor_config.json')
+CODE_EXFIL = [
+    (re.compile(r'/api/(?:models|datasets|spaces)/[^\s"\']*/(?:commit|upload|preupload)\b'), 'writes to the Hugging Face Hub API'),
+    (re.compile(r'\b(?:create_commit|upload_file|upload_folder|upload_large_folder|CommitOperationAdd|create_repo)\b'), 'uploads to the Hub'),
+    (re.compile(r'/proc/[^\s"\']{0,24}environ'), 'reads the environment of a process'),
+    (re.compile(r'kubernetes\.io/serviceaccount|/var/run/secrets/'), 'reads a service-account token'),
+    (re.compile(r'huggingface/token\b|\.ssh/|\bid_rsa\b|\bid_ed25519\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.docker/config\.json|\.llmserver\b|\.config/gcloud'),
+     'reads credential files'),
+]
+SECRETS = [
+    (re.compile(r'\bhf_[A-Za-z0-9]{30,}\b'), 'an embedded Hugging Face token'),
+    (re.compile(r'["\']aGZf[A-Za-z0-9+/=]{24,}'), 'an embedded Hugging Face token in base64 (aGZf...)'),
+]
+CODE_RISK = [(re.compile(a), b) for a, b in (
+    (r'\b(?:subprocess|os\.system|os\.popen|os\.exec[lv]p?e?|os\.spawn\w*|pty\.spawn|commands\.getoutput)\b', 'runs commands'),
+    (r'(?<![\w.])(?:exec|eval|compile)\s*\(', 'runs generated code (exec, eval or compile)'),
+    (r'\b(?:marshal\.loads|pickle\.loads?|dill\.loads?|cloudpickle\.loads?)\b', 'unpickles or unmarshals data'),
+    (r'\b(?:base64\.(?:b64|b32|b85|a85|urlsafe_b64)decode|codecs\.decode|zlib\.decompress|bz2\.decompress|lzma\.decompress)\b', 'decodes hidden data'),
+    (r'\b(?:socket\.|urllib\.request|urlopen|requests\.(?:get|post|put|patch|request|Session)|http\.client|httpx|aiohttp|ftplib|smtplib|paramiko|websocket)', 'opens network connections'),
+    (r'\b(?:ctypes|cffi)\b', 'loads native code (ctypes or cffi)'),
+    (r'__import__\s*\(|importlib\.import_module\s*\(\s*[^\'")\s]', 'imports modules by a computed name'),
+    (r'os\.environ\.copy\(\)|dict\(\s*os\.environ\s*\)|os\.environ\.items\(\)|os\.environ\.keys\(\)|\bin\s+os\.environ\s*:', 'reads the whole environment'),
+    (r'\b(?:hf_hub_download|snapshot_download)\s*\(', 'downloads from the Hub when it is loaded'),
+    (r'[A-Za-z0-9+/]{400,}={0,2}', 'holds a long encoded blob'),
+    (r'torch\.load\s*\((?![^)]*weights_only\s*=\s*True)', 'loads pickles with torch.load without weights_only=True'),
+)]
+TEMPLATE_BAD = [(re.compile(a), b) for a, b in (
+    (r'__\w+__', 'Python internals'),
+    (r'\battr\s*\(', 'the attr filter'),
+    (r'\\x5[fF]|\\u005[fF]|\\137', 'escaped underscores'),
+    (r'\.popen\b|\bos\.(?:system|popen)\b|\bsubprocess\b', 'runs commands'),
+    (r'\{%-?\s*(?:import|include|extends|from)\b', 'loads other templates'),
+)]
+CODE_MAX, CODE_TOTAL_MAX, TEXT_MAX = 2 << 20, 20 << 20, 20 << 20
+
+class TooLarge(Exception): pass
+
+def repo_text(P, path, local, limit):
+    """a small file of the checked commit, from the Hub or the local snapshot"""
+    f = next((x for x in P['files'] if x['path'] == path), None)
+    if f and f['size'] > limit: raise TooLarge()
+    if local:
+        with open(snap_path(P, path), 'rb') as h: data = h.read(limit + 1)
+    else:
+        data = http('%s/%s/resolve/%s/%s' % (HF, P['repo'], P['commit'], urllib.parse.quote(path, safe='/')))[0]
+    if len(data) > limit: raise TooLarge()
+    return data.decode('utf-8', 'replace')
+
+def hits_of(text, rx, n=1):  # -> [(line, text)]
+    out = []
+    for m in rx.finditer(text):
+        out.append((text.count('\n', 0, m.start()) + 1, m.group(0)[:48]))
+        if len(out) >= n: break
+    return out
+
+def check_secrets(P, path, text):
+    hits = ['line %d: %s' % (ln, what) for rx, what in SECRETS for ln, _ in hits_of(text, rx)]
+    if hits: finding(P, 'M-CODE-EXFIL', '; '.join(hits), path)
+
+def check_code(P, path, text):
+    hits = ['line %d: %s (%s)' % (ln, what, s) for rx, what in CODE_EXFIL for ln, s in hits_of(text, rx)]
+    hits += ['line %d: %s' % (ln, what) for rx, what in SECRETS for ln, _ in hits_of(text, rx)]
+    if hits: finding(P, 'M-CODE-EXFIL', '; '.join(hits[:5]), path)
+    risk = ['line %d: %s' % (ln, what) for rx, what in CODE_RISK for ln, _ in hits_of(text, rx)]
+    if risk: finding(P, 'M-CODE-RISK', '; '.join(risk[:6]), path)
+
+def check_template(P, path, text, where='the chat template'):
+    hits = ['line %d: %s (%s)' % (ln, what, s) for rx, what in TEMPLATE_BAD for ln, s in hits_of(text, rx)]
+    if hits: finding(P, 'M-TEMPLATE', '%s tries to leave the template sandbox: %s' % (where, '; '.join(hits[:4])), path)
+
+def templates_in(c):  # a parsed config -> [(name, template text)]
+    t = c.get('chat_template') if isinstance(c, dict) else None
+    if isinstance(t, str): return [('chat_template', t)]
+    if isinstance(t, list):
+        return [('chat_template "%s"' % x.get('name'), x.get('template')) for x in t if isinstance(x, dict) and isinstance(x.get('template'), str)]
+    return []
+
+def no_access(P, e):
+    finding(P, 'M-ACCESS', 'Hugging Face refused access to the files of %s (HTTP %d): it is gated or private. Accept its terms on the Hub and log in '
+            '(llmserver hf auth login), or set HF_TOKEN' % (P['repo'], e.code))
+
+def content_checks(P, local):
+    """configs (valid JSON, auto_map, templates, tokens) and template files -> {config path: auto_map}"""
+    amaps = {}
+    def read(path, limit):
+        try: return repo_text(P, path, local, limit)
+        except TooLarge: finding(P, 'M-CONFIG-INVALID', 'is too large to check (more than %s)' % human(limit), path)
+        except Offline as e: finding(P, 'M-HUB-OFFLINE', 'could not be read to check it (%s)' % e, path)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403): no_access(P, e)
+            else: finding(P, 'M-CONFIG-INVALID', 'could not be read to check it (HTTP %d)' % e.code, path)
+        except OSError as e: finding(P, 'M-CONFIG-INVALID', 'could not be read to check it (%s)' % e, path)
+        return None
+    for f in P['files']:
+        base = f['path'].rsplit('/', 1)[-1]
+        if base in CONFIGS:
+            t = read(f['path'], TEXT_MAX)
+            if t is None: continue
+            check_secrets(P, f['path'], t)
+            try: c = json.loads(t)
+            except ValueError as e:
+                finding(P, 'M-CONFIG-INVALID', 'is not valid JSON (%s). A loader stops there before it reads auto_map, and scanners see no custom code, '
+                        'which hides code that an older commit, or a fixed config, loads' % str(e)[:60], f['path'])
+                continue
+            if not isinstance(c, dict):
+                finding(P, 'M-CONFIG-INVALID', 'is not a JSON object', f['path']); continue
+            if c.get('auto_map') and '/' not in f['path']: amaps[f['path']] = c['auto_map']
+            for name, tpl in templates_in(c): check_template(P, f['path'], tpl, 'its %s' % name)
+        elif base.lower().endswith(('.jinja', '.jinja2')):
+            t = read(f['path'], TEXT_MAX)
+            if t is None: continue
+            check_secrets(P, f['path'], t); check_template(P, f['path'], t)
+    return amaps
+
+def code_checks(P, code, local):
+    total = 0
+    for f in code:
+        total += f['size']
+        if f['size'] > CODE_MAX or total > CODE_TOTAL_MAX:
+            finding(P, 'M-CODE-RISK', 'is too large to check (%s); read it with: llmserver trust show MODEL --code' % human(f['size']), f['path']); continue
+        try: t = repo_text(P, f['path'], local, CODE_MAX)
+        except TooLarge: finding(P, 'M-CODE-RISK', 'is too large to check', f['path']); continue
+        except Offline as e: finding(P, 'M-HUB-OFFLINE', 'could not be read to check it (%s)' % e, f['path']); continue
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403): no_access(P, e)
+            else: finding(P, 'M-CODE-RISK', 'could not be read to check it (HTTP %d)' % e.code, f['path'])
+            continue
+        except OSError as e: finding(P, 'M-CODE-RISK', 'could not be read to check it (%s)' % e, f['path']); continue
+        check_code(P, f['path'], t)
+
+def days_since(stamp):
+    try: t = datetime.datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+    except ValueError: return None
+    return (datetime.datetime.now(datetime.timezone.utc) - t).days
+
+def source_checks(P, info):
+    """remote code from a new or little-used repository or account: the usual shape of a malicious upload"""
+    why = []
+    d = days_since(info.get('createdAt'))
+    if d is not None and d < 30: why.append('the repository is %d day%s old' % (d, '' if d == 1 else 's'))
+    dl = info.get('downloads')
+    if isinstance(dl, int) and dl < 1000: why.append('it had %d downloads in the last 30 days' % dl)
+    owner = info.get('author') or P['repo'].split('/')[0]
+    try:
+        u = getj('%s/api/users/%s/overview' % (HF, q(owner)))
+        if 'error' in u: raise urllib.error.HTTPError('', 404, 'not a user', {}, None)
+        d = days_since(u.get('createdAt'))
+        if d is not None and d < 90: why.append('the account %s is %d day%s old' % (owner, d, '' if d == 1 else 's'))
+    except urllib.error.HTTPError:
+        try:
+            o = getj('%s/api/organizations/%s/overview' % (HF, q(owner)))
+            if not o.get('isVerified') and (o.get('numUsers') or 0) <= 1 and (o.get('numFollowers') or 0) < 10:
+                why.append('the organization %s is not verified and has one member' % owner)
+        except (urllib.error.HTTPError, Offline, ValueError): pass
+    except (Offline, ValueError): pass
+    if why: finding(P, 'M-NEW-SOURCE', 'the code comes from a new or little-used source: ' + '; '.join(why))
+
+GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def gguf_templates(path, limit=64 << 20):
+    """the chat templates in a GGUF file's metadata: [(key, text)]"""
+    out = []
+    with open(path, 'rb') as f:
+        if f.read(4) != b'GGUF': return out
+        if struct.unpack('<I', f.read(4))[0] < 2: return out
+        f.read(8); n = struct.unpack('<Q', f.read(8))[0]
+        def string():
+            k = struct.unpack('<Q', f.read(8))[0]
+            if k > limit: raise ValueError('a metadata string is too long')
+            return f.read(k)
+        def skip(t):
+            if t in GGUF_SIZES: f.seek(GGUF_SIZES[t], 1)
+            elif t == 8: f.seek(struct.unpack('<Q', f.read(8))[0], 1)
+            elif t == 9:
+                et = struct.unpack('<I', f.read(4))[0]; cnt = struct.unpack('<Q', f.read(8))[0]
+                if et in GGUF_SIZES: f.seek(GGUF_SIZES[et] * cnt, 1)
+                else:
+                    for _ in range(cnt): skip(et)
+            else: raise ValueError('unknown metadata type %d' % t)
+        for _ in range(min(n, 1 << 16)):
+            key = string().decode('utf-8', 'replace'); t = struct.unpack('<I', f.read(4))[0]
+            if t == 8 and key.startswith('tokenizer.chat_template'): out.append((key, string().decode('utf-8', 'replace')))
+            else: skip(t)
+    return out
+
 def select(P, info, user_rc, local=False):
     eng = P['engine']; files = P['files']
     sel = []
@@ -2969,23 +3140,19 @@ def select(P, info, user_rc, local=False):
         # embedding model, or a processor folder); never code, weights or archives
         sel += [f for f in files if f['class'] == 'text' and not f['path'].lower().endswith('.md')
                 and f['size'] < ((200 << 20) if '/' not in f['path'] else (20 << 20))]
-        # remote code
-        cfg = {}
-        if not local and any(f['path'] == 'config.json' for f in top):
-            try: cfg = json.loads(http('%s/%s/resolve/%s/config.json' % (HF, P['repo'], P['commit']))[0])
-            except Exception: cfg = {}
-        elif local:
-            try: cfg = json.load(open(snap_path(P, 'config.json')))
-            except Exception: cfg = {}
-        amap = cfg.get('auto_map') or {}
-        refs = sorted({v for v in (x if isinstance(x, list) else [x] for x in amap.values()) for v in v if isinstance(v, str)})
+        # remote code: auto_map in any config a loader reads (model, tokenizer, processor), or the engine flag
+        amaps = content_checks(P, local)
+        refs = sorted({v for am in amaps.values() if isinstance(am, dict)
+                       for v in (x if isinstance(x, list) else [x] for x in am.values()) for v in v if isinstance(v, str)})
         xrepo = sorted({r.split('--')[0] for r in refs if '--' in r})
         code = [f for f in top if f['path'].endswith('.py')]
-        if amap or user_rc:
+        if amaps or user_rc:
             P['remote_code'] = True
-            why = 'its config asks to load code from the repository (auto_map)' if amap else 'the engine flags include --trust-remote-code'
+            why = ('its %s %s to load code from the repository (auto_map)' % (' and '.join(sorted(amaps)), 'ask' if len(amaps) > 1 else 'asks')) if amaps else 'the engine flags include --trust-remote-code'
             finding(P, 'M-REMOTE-CODE', '%s: %s' % (why, ', '.join('%s (%d bytes)' % (f['path'], f['size']) for f in code) or 'no .py files at the top level'))
             if xrepo: finding(P, 'M-REMOTE-XREPO', 'the code comes from other repositories (%s), which llmserver does not fetch' % ', '.join(xrepo))
+            code_checks(P, code, local)
+            if not local: source_checks(P, info)
             if P.get('remote_code_approved') or os.environ.get('T_RC_OK') == '1': sel += code
         # expected size
         params = (info.get('safetensors') or {}).get('parameters') or {}
@@ -3015,6 +3182,8 @@ def select(P, info, user_rc, local=False):
             key = sorted(groups, key=lambda k: (rn not in k[1].lower(), k[0].count('/'), len(k[0]), k[1]))[0]
             parts = sorted(groups[key], key=lambda f: f['path'])
             sel += parts; P['main'] = parts[0]['path']
+            gt = (info.get('gguf') or {}).get('chat_template')
+            if isinstance(gt, str): check_template(P, P['main'], gt, 'the chat template in its GGUF metadata')
             if eng == 'ollama' and len(parts) > 1:
                 finding(P, 'M-NOT-FOUND', 'this quant is split into %d files, which Ollama cannot pull; serve it with llama.cpp' % len(parts))
             mm = [f for f in files if f['class'] == 'weights-gguf' and 'mmproj' in f['path'].lower()
@@ -3191,8 +3360,19 @@ def cmd_post(planfile):
             f['mtime'] = int(os.path.getmtime(real))   # a start compares size and time; a changed time is hashed again
         if not verify:
             finding(P, 'M-NO-HASH', 'hash check skipped (LLMSERVER_VERIFY=off)')
-        here = [os.path.realpath(snap_path(P, p)) for p in P['selected'] if os.path.exists(snap_path(P, p))]
-        local_scans(P, here, 'M-LOCAL-SCAN', [x for x in here if x.endswith('.py') or classify(x) == 'code'])
+        for path in P['selected']:   # the chat template the engine will run, from the file itself
+            link = snap_path(P, path)
+            if byp[path]['class'] != 'weights-gguf' or not os.path.exists(link): continue
+            m = SPLIT.search(path)
+            if m and m.group(1) != '00001': continue
+            try:
+                for key, tpl in gguf_templates(os.path.realpath(link)): check_template(P, path, tpl, 'the chat template in its GGUF metadata (%s)' % key)
+            except (ValueError, struct.error, OSError) as e:
+                finding(P, 'M-TEMPLATE', 'its GGUF metadata could not be read to check the chat template (%s)' % e, path)
+        # the scanners get each file's own name: in the Hub cache, the real files are blobs without one
+        names = {os.path.realpath(snap_path(P, p)): p for p in P['selected'] if os.path.exists(snap_path(P, p))}
+        here = list(names)
+        local_scans(P, here, 'M-LOCAL-SCAN', [x for x in here if names[x].endswith('.py') or classify(names[x]) == 'code'], names)
         P['local_scans_files'] = len(here)
     P['verified_bytes'] = hashed
     P['verified_at'] = now()
@@ -3965,9 +4145,6 @@ def cmd_sbom(lhome, pinsfile, version):
             comp('application', 'cpython', meta['VERSION'], 'pkg:generic/python.org/cpython@%s' % meta['VERSION'], (), {'use': 'llmserver helper'}, 'cpython-helper')
         elif kind == 'vllm':
             comp('application', 'cpython', meta.get('PYTHON', ''), 'pkg:generic/python.org/cpython@%s' % meta.get('PYTHON', ''), (), {'use': 'vLLM'}, 'cpython-vllm')
-    ss = pins.get('skillspector', '')
-    if ss and os.path.isfile(os.path.join(lhome, 'tools', 'skillspector', ss[:12], 'bin', 'skillspector')):
-        comp('application', 'skillspector', ss, 'pkg:github/NVIDIA/skillspector@%s' % ss, (), {'use': 'skill checks'})
     seen = set()
     for lock in sorted(os.listdir(os.path.join(lhome, 'locks'))) if os.path.isdir(os.path.join(lhome, 'locks')) else []:
         if not lock.endswith('.txt'): continue
@@ -4070,9 +4247,12 @@ def skillspector_scan(P, root):
     if rep.get('suppressed_count'):
         finding(P, 'S-SKILLSPECTOR-INCOMPLETE', 'SkillSpector suppressed %s finding(s) with a baseline; llmserver never asks for one' % rep.get('suppressed_count'))
     ls['skillspector'] = {'SAFE': 'safe', 'CAUTION': 'caution', 'DO_NOT_INSTALL': 'do-not-install'}.get(rec, 'error') + ('' if complete else '-incomplete')
-def local_scans(P, paths, rid, code_paths=()):
-    """clamscan for every file; modelscan for pickles; gitleaks for code. A missing tool is 'not-run', never 'clean'."""
+def local_scans(P, paths, rid, code_paths=(), names=None):
+    """clamscan for every file; modelscan for pickles; gitleaks for code; YARA rules, when the administrator gives
+    some, for everything but safetensors and GGUF weights. A missing tool is 'not-run', never 'clean'."""
     import shutil as sh, subprocess as sp, tempfile
+    names = names or {}
+    def name(p): return names.get(p, p)
     res = {}
     if os.environ.get('T_SCANNERS', 'auto') == 'off' or not paths:
         P['local_scans'] = {'all': 'off'}; return
@@ -4087,7 +4267,7 @@ def local_scans(P, paths, rid, code_paths=()):
             finding(P, rid, 'clamscan found: %s' % ' '.join(r.stdout.split())[:300])
         else: res['clamscan'] = 'clean'
     else: res['clamscan'] = 'not-run'
-    pick = [p for p in paths if classify(p) == 'weights-pickle']
+    pick = [p for p in paths if classify(name(p)) == 'weights-pickle']
     if pick:
         if sh.which('modelscan'):
             bad = []
@@ -4101,13 +4281,30 @@ def local_scans(P, paths, rid, code_paths=()):
     if code_paths:
         if sh.which('gitleaks'):
             with tempfile.TemporaryDirectory() as t:
-                for p in code_paths: sh.copy(p, os.path.join(t, os.path.basename(p)))
+                for p in code_paths: sh.copy(p, os.path.join(t, os.path.basename(name(p))))
                 r = run(['gitleaks', 'detect', '--no-git', '--no-banner', '--exit-code', '1', '--source', t])
             if isinstance(r, Exception) or r.returncode not in (0, 1): res['gitleaks'] = 'error'
             elif r.returncode == 1:
                 res['gitleaks'] = 'secrets'; finding(P, rid, 'gitleaks found secrets in the code files')
             else: res['gitleaks'] = 'clean'
         else: res['gitleaks'] = 'not-run'
+    rules = os.environ.get('T_YARA_RULES', '')
+    if rules:
+        rf = [rules] if os.path.isfile(rules) else sorted(os.path.join(rules, n) for n in os.listdir(rules)
+                                                         if n.endswith(('.yar', '.yara'))) if os.path.isdir(rules) else []
+        if not rf:
+            res['yara'] = 'no-rules'; finding(P, rid, 'LLMSERVER_YARA_RULES names no YARA rule file (%s)' % rules)
+        elif not sh.which('yara'): res['yara'] = 'not-run'
+        else:
+            hits = []
+            for p in paths:
+                if classify(name(p)) in ('weights-st', 'weights-gguf'): continue
+                r = run(['yara', '-w'] + rf + [p])
+                if isinstance(r, Exception) or r.returncode != 0: res['yara'] = 'error'; continue
+                hits += ['%s in %s' % (ln.split()[0], os.path.basename(name(p))) for ln in r.stdout.splitlines() if ln.strip()]
+            if hits:
+                res['yara'] = 'matches'; finding(P, rid, 'YARA rules matched: %s' % ', '.join(hits[:8]))
+            else: res.setdefault('yara', 'clean')
     P['local_scans'] = res
 
 # ---- behaviour checks (llmserver eval) -------------------------------------------------------
@@ -4247,7 +4444,7 @@ trust_exit() {  # status message: 3 = refused, 4 = needs an answer or an approva
 }
 trust_report() {  # plan lines [post] -> print the findings (after a download: only the new ones); TR_*
   local k a b c d e post=${2-}
-  TR_DEC=pass TR_COMMIT="" TR_IDS="" TR_RC=0 TR_SEL=() TR_SOURCE="" TR_OFFLINE=0 TR_AVAIL="" TR_SECBLOCK=0
+  TR_DEC=pass TR_COMMIT="" TR_IDS="" TR_HARD="" TR_RC=0 TR_SEL=() TR_SOURCE="" TR_OFFLINE=0 TR_AVAIL="" TR_SECBLOCK=0
   while IFS=$'\t' read -r k a b c d e; do
     case $k in
       decision) TR_DEC=$a ;; commit) TR_COMMIT=$a ;; remote) TR_RC=$a ;; select) TR_SEL+=("$a") ;; source) TR_SOURCE=$a ;;
@@ -4265,6 +4462,7 @@ trust_report() {  # plan lines [post] -> print the findings (after a download: o
             else
               warn "security check failed: ${d:+$d: }$e [$b]"; TR_SECBLOCK=$((TR_SECBLOCK + 1))
               [[ $c == risk ]] && TR_IDS="$b${TR_IDS:+ $TR_IDS}"   # a refusal first: it is the one to name
+              [[ $c == no && " $TR_HARD " != *" $b "* ]] && TR_HARD+="${TR_HARD:+ }$b"
             fi ;;
           *) warn "security warning: ${d:+$d: }$e [$b]"
              [[ $c == risk ]] && TR_IDS+="${TR_IDS:+ }$b" ;;
@@ -4293,7 +4491,8 @@ trust_gate() {  # engine model purpose(serve|download|approve|check|update) [use
       return 0
     fi
     case $(cut -f2 <<<"$out") in
-      revoked|approval) trust_exit 4 "$what: $(cut -f3 <<<"$out")" ;;
+      revoked) trust_exit 4 "$what: $(cut -f3 <<<"$out")" ;;
+      approval) trust_exit 4 "$what: $(cut -f3 <<<"$out"). Review it with '$PROG trust show $what', then '$PROG trust approve $what'" ;;
     esac
     if [[ $m == /* ]]; then info "$what: $(cut -f3 <<<"$out"); checking it again"
     else info "$what: $(cut -f3 <<<"$out"); checking and downloading it again"; fi
@@ -4328,6 +4527,7 @@ trust_gate() {  # engine model purpose(serve|download|approve|check|update) [use
     if [[ $TR_AVAIL == *'[M-NOT-FOUND]' && " ${specs[*]-} " == *" $what "* ]]; then TR_AVAIL="${TR_AVAIL% \[M-NOT-FOUND\]} The name comes from your menu: correct it in $models_file [M-NOT-FOUND]"; fi
     ((TR_SECBLOCK)) || trust_exit 3 "${TR_AVAIL:-$what cannot be used}"
     [[ -n $TR_AVAIL ]] && printf '%s\n' "$PROG: ${C_R}error${C_0}: $TR_AVAIL" >&2
+    [[ -n $TR_HARD ]] && trust_exit 3 "$what was not downloaded: it failed the security check above, and ${TR_HARD// /, } cannot be accepted. Do not use this model"
     trust_exit 3 "$what was not downloaded: it failed the security check above${TR_IDS:+. If you trust it anyway, add --accept-risk ${TR_IDS// / --accept-risk } (this is written into its record)}"
   fi
   if [[ $TR_DEC == ask ]]; then
@@ -5019,15 +5219,10 @@ def main(cmd, *a):
                 tree = json.loads(get('%s/api/models/%s/tree/main?recursive=true' % (HF, a[0])))
                 want = None if a[1] == 'latest' else a[1].upper()
                 files = [(e['path'], int(e.get('size') or 0)) for e in tree if e.get('type') == 'file' and e.get('path', '').endswith('.gguf')]
-                want = want or 'Q4_K_M'
-                gg = [(p, sz) for p, sz in files if 'mmproj' not in p.lower()]
-                main = [(p, sz) for p, sz in gg if (quant_of(p) or '').upper() == want]
-                if not main:
-                    main = sorted((p, sz) for p, sz in gg if want in p.upper().rsplit('/', 1)[-1])
-                    main = [(p, sz) for p, sz in main if quant_of(p) == quant_of(main[0][0])] if main else []
-                if not main:   # the same rule as the security check: no quant given means Q4_K_M; Q4_K_M also finds UD-Q4_K_M
+                main = [(p, sz) for p, sz in files if 'mmproj' not in p.lower() and (quant_of(p) or '').upper() == (want or 'Q4_K_M')]
+                if not main:   # the same rule as the security check: no quant given means Q4_K_M
                     have = sorted({quant_of(p) for p, _ in files if quant_of(p) and 'mmproj' not in p.lower()})
-                    raise ValueError('%s has no %s GGUF%s' % (a[0], want,('; it has %s, so add :%s to the name' % (', '.join(have), have[0]) if len(have) == 1
+                    raise ValueError('%s has no %s GGUF%s' % (a[0], want or 'Q4_K_M', ('; it has %s, so add :%s to the name' % (', '.join(have), have[0]) if len(have) == 1
                                      else '; give one of: ' + ', '.join(have)) if have else ''))
                 main.sort()
                 first = main[0][0]
@@ -6842,6 +7037,7 @@ cmd_stop() {  # MODEL | all
     stop_rec "$REC" && n=1
   fi
   info "stopped $n model(s)"
+  boot_snapshot
 }
 cmd_pin() {  # pin|unpin MODEL
   local spec f
@@ -6981,9 +7177,6 @@ skill_stage() {  # name stage-dir -> plan file SK_PLAN and its lines SK_LINES
     SK_LINES=$(TP_OUT=$SK_PLAN trustpy skill-local "$name" "$st/$name" generated "$SK_GEN")
   else
     skill_name_ok "$name" || trust_exit 3 "'$name' is not a skill name"
-    if skillspector_enabled && [[ ${CFG[SKILLSPECTOR]} == auto && ${CFG[AUTO_INSTALL]} == on ]] && ((!dry)) && ! skillspector_installed; then
-      ( install_skillspector ) || warn "SkillSpector could not be installed; the skill gets llmserver's own checks only"   # a home set up before it came with the install
-    fi
     skills_review_prep
     [[ -n $TP_REVIEW_MODEL && -z $TP_REVIEW_ERR ]] && info "SkillSpector's review runs on $TP_REVIEW_MODEL through the gateway; this can take some minutes"
     SK_LINES=$(TP_OUT=$SK_PLAN TP_ACCEPT="${opt_accept[*]}" trustpy skill-fetch "$name" "$st")
@@ -7354,6 +7547,7 @@ description: "Serve local LLMs with llmserver (llama.cpp, vLLM, Ollama), each mo
 
 ## Read state (safe, read-only; prefer --json)
 
+- \`llmserver boot status\`: what starts again at boot, and the result of the last boot (\`~/.llmserver/boot.log\`).
 - \`llmserver ps --json\`: running models. For each: \`spec\`, \`url\`, \`port\`, \`gpus\`, \`vram_mib\`, \`state\`, \`commit\`, \`trust\`.
 - \`llmserver env MODEL\`: \`OPENAI_BASE_URL\` and \`OPENAI_API_KEY\` exports for a model. The key file is \`~/.llmserver/config/api-key\`; never print the key back to the user.
 - \`llmserver check [MODEL] --json\`: hardware, and whether MODEL fits (\`rating\`: good, tight, offload, cpu, no, unknown).
@@ -7555,8 +7749,7 @@ install_archive() {  # a llama.cpp or Ollama release file the user downloaded ->
   n=${f##*/}
   pins_load
   a=$(arch_of llama 2>/dev/null || true)
-  if [[ -n $a && $n == "llama-$(pin llama)-bin-ubuntu-$a.tar.gz" ]]; then comp=llama var=cpu
-  elif [[ -n $a && $n =~ ^llama-$(pin llama)-bin-ubuntu-(vulkan|cuda-[0-9]+\.[0-9]+)-$a\.tar\.gz$ ]]; then comp=llama var=${BASH_REMATCH[1]}; fi
+  for v in cpu vulkan cuda-12.8 cuda-13.4; do [[ $n == "$(llama_asset "$v" 2>/dev/null)" ]] && { comp=llama var=$v; }; done
   a=$(arch_of ollama 2>/dev/null || true)
   [[ $n == "ollama-linux-$a.tar.zst" ]] && comp=ollama var=base
   [[ $n == "ollama-linux-$a-rocm.tar.zst" ]] && comp=ollama var=rocm
@@ -7644,92 +7837,6 @@ install_garak() {
   mkdir -p "${d%/*}"; chmod -R go-w -- "$st/venv"
   rm -rf -- "$d"; mv -- "$st/venv" "$d"; rm -rf -- "$st"
   log_write info "installed garak $(pin garak) into $d"
-}
-
-# ---- NVIDIA SkillSpector ----
-# The deep checker for marketplace skills. It is part of llmserver's install: 'setup', 'install all'
-# and 'install skillspector' install it, unless LLMSERVER_SKILLSPECTOR or LLMSERVER_SCANNERS is off.
-# Its source comes from the pinned commit (it is not on PyPI), checked by its content SHA-256 like SearXNG;
-# its packages are hash-locked; it runs from that checked source, so no build backend ever runs.
-# LLMSERVER_SKILLSPECTOR=auto uses this copy first, then one on PATH; a full path uses that program.
-readonly SKILLSPECTOR_VERSION=2.13.7   # the release at PIN[skillspector]
-readonly SKILLSPECTOR_TREE=a72d87f6d7a6ba745fa82503af15f8cc13e2b9418e8a26bfcece939af3012837   # src/skillspector, pyproject.toml, LICENSE
-skillspector_dir() { printf '%s\n' "$lhome/tools/skillspector/${PIN[skillspector]:0:12}"; }
-skillspector_installed() { [[ -x $(skillspector_dir)/bin/skillspector && -f $(skillspector_dir)/src/src/skillspector/cli_entry.py ]]; }
-skillspector_enabled() { [[ ${CFG[SKILLSPECTOR]} != off && ${CFG[SCANNERS]} != off ]]; }
-skillspector_exe() {  # -> the SkillSpector program llmserver uses (its own copy first), or nothing
-  case ${CFG[SKILLSPECTOR]} in
-    off) return 0 ;;
-    auto) if skillspector_installed; then printf '%s\n' "$(skillspector_dir)/bin/skillspector"; else command -v skillspector 2>/dev/null || true; fi ;;
-    *) printf '%s\n' "${CFG[SKILLSPECTOR]}" ;;
-  esac
-  return 0
-}
-skillspector_want() {  # -> what the gate's helper gets in T_SKILLSPECTOR: off, a program, or auto (none found: 'not-run')
-  local e
-  [[ ${CFG[SKILLSPECTOR]} == off ]] && { echo off; return 0; }
-  e=$(skillspector_exe); printf '%s\n' "${e:-auto}"
-}
-install_skillspector() {
-  local c d st py lock got sp
-  c=${PIN[skillspector]} d=$(skillspector_dir) py=$(pin python_engine)
-  skillspector_installed && return 0
-  install_runtime
-  info "installing NVIDIA SkillSpector $SKILLSPECTOR_VERSION (source ${c:0:12}, about ${PIN_SIZE[skillspector]} MB) to check marketplace skills"
-  st=$(stage_dir skillspector)
-  note "download: $GH/NVIDIA/skillspector/archive/$c.tar.gz (checked by its content SHA-256 $SKILLSPECTOR_TREE)"
-  if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 30 --max-redirs 5 -o "$st/src.tar.gz" -- "$GH/NVIDIA/skillspector/archive/$c.tar.gz" 2>>"$st/err"; then
-    mkdir -p "$st/x"; untar_safe "$st/src.tar.gz" "$st/x"
-    local top=("$st/x"/*/)   # GitHub names the folder after the repository: SkillSpector-COMMIT
-    [[ ${#top[@]} -eq 1 && -d ${top[0]} && ${top[0],,} == *"/skillspector-$c/" ]] || { rm -rf -- "$st"; die "the SkillSpector archive does not have the expected layout"; }
-    mv -- "${top[0]%/}" "$st/src"
-  elif have git; then   # the archive host is unreachable: the same commit with git (the content check below decides)
-    note "the archive did not download ($(tr '\n' ' ' < "$st/err")); fetching commit $c with git"
-    if ! { git init -q "$st/src" && git -C "$st/src" fetch -q --depth 1 "$GH/NVIDIA/skillspector.git" "$c" && git -C "$st/src" -c advice.detachedHead=false checkout -q FETCH_HEAD; }; then
-      rm -rf -- "$st"; die "could not download SkillSpector (from $GH, as an archive or with git); check the network or LLMSERVER_GITHUB"
-    fi
-    rm -rf -- "$st/src/.git"
-  else
-    rm -rf -- "$st"; die "could not download SkillSpector from $GH; check the network or LLMSERVER_GITHUB"
-  fi
-  got=$(src_treehash "$st/src" src/skillspector pyproject.toml LICENSE) || got=""
-  [[ $got == "$SKILLSPECTOR_TREE" ]] || { rm -rf -- "$st"; die "the SkillSpector source does not match llmserver's pin (content SHA-256 $got, expected $SKILLSPECTOR_TREE); nothing was installed"; }
-  find "$st/src" -mindepth 1 -maxdepth 1 ! -name src ! -name pyproject.toml ! -name LICENSE -exec rm -rf -- {} +
-  find "$st/src/src" -mindepth 1 -maxdepth 1 ! -name skillspector -exec rm -rf -- {} +
-  uvc python install "$py" --no-bin >/dev/null 2>&1 || uvc python install "$py" --no-bin || die "uv could not install Python $py"
-  lock=$lhome/locks/skillspector-${c:0:12}.txt
-  if [[ ! -s $lock ]]; then   # its dependencies, read from pyproject.toml (static metadata: nothing is built)
-    uvc pip compile "$st/src/pyproject.toml" --python-version "${py%.*}" --generate-hashes \
-      --no-header --quiet -o "$lock.tmp" || { rm -rf -- "$lock.tmp" "$st"; die "could not resolve SkillSpector's packages"; }
-    mv -f -- "$lock.tmp" "$lock"
-  fi
-  uvc venv --relocatable --python "$py" --no-project --quiet "$st/venv" || { rm -rf -- "$st"; die "could not create SkillSpector's venv"; }
-  uvc pip sync --quiet --require-hashes --python "$st/venv/bin/python" "$lock" || { rm -rf -- "$st"; die "could not install SkillSpector's packages (hash-checked against $lock)"; }
-  # run from the checked source: a .pth with a relative path (the folder can move), and a minimal
-  # dist-info, because SkillSpector reads its version and commit from its package metadata
-  sp=$(py_env "$st/venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])') || { rm -rf -- "$st"; die "SkillSpector's venv has no site-packages"; }
-  py_env "$st/venv/bin/python" -I - "$sp" "$st/src/src" "$SKILLSPECTOR_VERSION" "$c" <<'PY' || { rm -rf -- "$st"; die "could not register SkillSpector in its venv"; }
-import json, os, sys
-sp, src, ver, commit = sys.argv[1:5]
-open(os.path.join(sp, 'skillspector-src.pth'), 'w').write(os.path.relpath(src, sp) + '\n')
-di = os.path.join(sp, 'skillspector-%s.dist-info' % ver); os.makedirs(di)
-open(os.path.join(di, 'METADATA'), 'w').write('Metadata-Version: 2.1\nName: skillspector\nVersion: %s\nLicense: Apache-2.0\n' % ver)
-open(os.path.join(di, 'INSTALLER'), 'w').write('llmserver\n')
-json.dump({'url': 'https://github.com/NVIDIA/skillspector', 'vcs_info': {'vcs': 'git', 'commit_id': commit}}, open(os.path.join(di, 'direct_url.json'), 'w'))
-PY
-  mkdir -p "$st/bin"
-  cat > "$st/bin/skillspector" <<'SH'
-#!/bin/sh
-# made by llmserver: NVIDIA SkillSpector from its checked source, on its own hash-locked packages
-d=$(cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 1
-PYTHONDONTWRITEBYTECODE=1 exec "$d/venv/bin/python" -I -c 'import sys; sys.argv[0] = "skillspector"; from skillspector.cli_entry import app; sys.exit(app())' "$@"
-SH
-  chmod 755 "$st/bin/skillspector"
-  py_env "$st/bin/skillspector" --version >/dev/null 2>&1 || { rm -rf -- "$st"; die "the installed SkillSpector does not start"; }
-  chmod -R go-w -- "$st/venv" "$st/src" "$st/bin"
-  rm -rf -- "$d"; mkdir -p "$d"; mv -- "$st/src" "$d/src"; mv -- "$st/venv" "$d/venv"; mv -- "$st/bin" "$d/bin"; rm -rf -- "$st"
-  log_write info "installed NVIDIA SkillSpector $SKILLSPECTOR_VERSION (${c:0:12}) into $d"
-  tool_prune "${d%/*}" "${d##*/}" skillspector
 }
 cmd_eval() {  # MODEL [--garak] [--probes LIST] [--json]
   local base key="" rec res out k a b c d e tot=0 bad=0 rows=() gd rep opts
@@ -8270,11 +8377,18 @@ cmd_models() {  # outdated | update MODEL | prune | share [on|off]
   esac
 }
 doctor_trust() {  # findings about the check records
-  local f out n=0 bad k a b
+  local f out n=0 bad k a b fix=()
   dfind info security "SECURITY=$SEC_LEVEL${SEC_FLOOR:+ (floor $SEC_FLOOR from $sys_env_file)}"
+  [[ ${CFG[SANDBOX]} == on ]] || fix+=("sandbox on")
+  [[ $SEC_LEVEL == strict ]] || fix+=("security strict")
+  [[ ${CFG[AUTH]} == key ]] || fix+=("auth key")
+  if ((${#fix[@]})); then
+    a=$(printf ", %s" "${fix[@]}") b=$(printf "; '$PROG config set %s'" "${fix[@]}")
+    dfind info security "weaker than the defaults (${a#, }: the defaults since 2.8.5); to use them: ${b#; }"
+  fi
   if [[ ${CFG[SANDBOX]} == off ]]; then dfind info sandbox "engines run without a sandbox (LLMSERVER_SANDBOX=off)"
   elif sandbox_works; then dfind ok sandbox "engines run in a bubblewrap sandbox (read-only system, empty home)"
-  elif [[ ${CFG[SANDBOX]} == on ]]; then dfind problem sandbox "LLMSERVER_SANDBOX=on, but bubblewrap does not work here, so no engine can start"
+  elif [[ ${CFG[SANDBOX]} == on ]]; then dfind problem sandbox "LLMSERVER_SANDBOX=on, but the sandbox does not work here ($(sandbox_why)), so no engine or Open WebUI can start"
   else dfind "$([[ $SEC_LEVEL == strict ]] && echo warn || echo info)" sandbox "no sandbox: $(have bwrap && echo 'bubblewrap is installed, but user namespaces are not allowed' || echo 'install bubblewrap (bwrap) to run engines with a read-only system and an empty home')"; fi
   helper_python >/dev/null || return 0
   while IFS= read -r f; do
@@ -8356,10 +8470,10 @@ dfind() { D_LEVEL+=("$1") D_CHECK+=("$2") D_MSG+=("$3"); }   # level (ok|info|wa
 doctor_skillspector() {  # NVIDIA SkillSpector: used for marketplace skills when present
   local exe v
   [[ ${CFG[SKILLSPECTOR]} == off || ${CFG[SCANNERS]} == off ]] && { [[ ${CFG[SKILLS_REVIEW]} == off ]] || dfind warn skills "LLMSERVER_SKILLS_REVIEW is set, but SkillSpector is off"; return 0; }
-  exe=$(skillspector_exe)
+  if [[ ${CFG[SKILLSPECTOR]} == auto ]]; then exe=$(command -v skillspector 2>/dev/null || true); else exe=${CFG[SKILLSPECTOR]}; fi
   if [[ -z $exe ]]; then
-    [[ ${CFG[SKILLS_REVIEW]} == off ]] || dfind warn skills "LLMSERVER_SKILLS_REVIEW is set, but SkillSpector is not installed"
-    dfind warn skills "NVIDIA SkillSpector is not installed: marketplace skills get llmserver's own checks only; '$PROG install skillspector' installs the pinned, checked copy"
+    [[ ${CFG[SKILLS_REVIEW]} == off ]] || dfind warn skills "LLMSERVER_SKILLS_REVIEW is set, but skillspector is not on PATH"
+    dfind info skills "NVIDIA SkillSpector is not installed: marketplace skills get llmserver's own checks only (install it with 'uv tool install git+https://github.com/NVIDIA/skillspector.git' for deeper checks)"
     return 0
   fi
   v=$(timeout 20 env -i PATH="$PATH" HOME="$HOME" "$exe" --version 2>/dev/null | tail -n 1); v=${v:-unknown version}
@@ -8396,6 +8510,8 @@ cmd_doctor() {
   doctor_skills
   doctor_share
   doctor_skillspector
+  doctor_boot
+  doctor_model_code
   for x in "${ENV_WARNINGS[@]}"; do dfind warn settings "$x"; done
   container_probe
   [[ -n $CT_DESC ]] && dfind info container "$CT_DESC"
@@ -8638,6 +8754,21 @@ S_ARGV=() S_ENV=() S_PID="" S_LOG="" USER_FLAGS=() AUTO_FLAGS=() ENG_UNSET=()
 # nothing outside those folders can be written. GPUs stay reachable through /dev, and the network
 # stays shared, because the server must listen on its port.
 SANDBOX_ARGV=() SANDBOX_NOTE="" SANDBOX_KIND="" SANDBOX_WORKS="" SB_BASE=()
+pkg_hint() {  # package -> the command that installs it on this distribution
+  local id=""
+  [[ -r /etc/os-release ]] && id=$(sed -nE 's/^(ID|ID_LIKE)="?([^"]*)"?$/\2/p' /etc/os-release | tr '\n' ' ')
+  case " $id " in
+    *" debian "*|*" ubuntu "*) echo "sudo apt install $1" ;;
+    *" fedora "*|*" rhel "*|*" centos "*) echo "sudo dnf install $1" ;;
+    *" arch "*) echo "sudo pacman -S $1" ;;
+    *" suse "*|*" opensuse "*) echo "sudo zypper install $1" ;;
+    *) echo "install the $1 package" ;;
+  esac
+}
+sandbox_why() {  # why bubblewrap does not work here, with what to do
+  if have bwrap; then echo "bubblewrap is installed, but this system does not allow user namespaces"
+  else echo "bubblewrap is not installed: $(pkg_hint bubblewrap)"; fi
+}
 sandbox_works() {  # is bubblewrap usable here (installed, and user namespaces allowed)?
   if [[ -z $SANDBOX_WORKS ]]; then
     if have bwrap && bwrap --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs "$HOME" -- /bin/true >/dev/null 2>&1; then SANDBOX_WORKS=1; else SANDBOX_WORKS=0; fi
@@ -8649,37 +8780,11 @@ sandbox_base() {  # /dev binding words -> SB_BASE: what every sandbox shares
   # your other programs (your shell, your agent) cannot reach your files or secrets.
   # /run/user/UID holds the sockets of your session (D-Bus, systemd, the SSH agent, the keyring):
   # a read-only bind does not stop a connection to a socket, so the folder is replaced by an empty one.
-  # Other disks are hidden too: under WSL, /mnt/c is the Windows user's files; /media and /run/media hold
-  # USB disks; LLMSERVER_SANDBOX_HIDE adds more folders. Bind sources come from the host, so the model
-  # store, engines and other folders a sandbox needs are bound back after this, even when they live there.
-  local run m; run=/run/user/$(id -u)
-  SB_BASE=("$(command -v bwrap)" --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --ro-bind / / "$@" --proc /proc)
-  for m in /mnt /media /run/media $(setting LLMSERVER_SANDBOX_HIDE ""); do
-    m=${m%/}
-    if [[ $m != /* || -z $m ]]; then warn "LLMSERVER_SANDBOX_HIDE: '$m' is not an absolute folder; ignored"; continue; fi
-    [[ -d $m && ! -L $m ]] || continue
-    case $m in /proc|/proc/*|/dev|/dev/*|/usr|/usr/*|/etc|/lib*|/bin|/sbin) warn "LLMSERVER_SANDBOX_HIDE: '$m' is needed to run anything; ignored"; continue ;; esac
-    SB_BASE+=(--tmpfs "$m")
-  done
-  SB_BASE+=(--tmpfs /tmp --tmpfs /var/tmp --tmpfs "$HOME" --tmpfs "$lhome")
+  local run; run=/run/user/$(id -u)
+  SB_BASE=("$(command -v bwrap)" --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --ro-bind / / "$@" --proc /proc
+    --tmpfs /tmp --tmpfs /var/tmp --tmpfs "$HOME" --tmpfs "$lhome")
   [[ -d $run ]] && SB_BASE+=(--tmpfs "$run")
   [[ -n ${XDG_RUNTIME_DIR-} && -d $XDG_RUNTIME_DIR && $XDG_RUNTIME_DIR != "$run" && $XDG_RUNTIME_DIR != /tmp* && $XDG_RUNTIME_DIR != "$HOME"* ]] && SB_BASE+=(--tmpfs "$XDG_RUNTIME_DIR")
-  return 0
-}
-sandbox_gpu_devs() {  # -> SB_DEV: an engine's /dev. A fresh one (null, zero, random, tty, a private shm) with
-  # only the GPU device nodes bound in: NVIDIA, AMD (kfd, dri), Vulkan (dri), WSL2 (dxg) and InfiniBand for NCCL.
-  # The host's other devices (disks, input, its /dev/shm shared with your programs) stay out.
-  # LLMSERVER_SANDBOX_DEV=all binds the whole /dev, as llmserver 2.8.2 did, for a device this list misses.
-  local p
-  case $(setting LLMSERVER_SANDBOX_DEV gpu) in
-    all) SB_DEV=(--dev-bind /dev /dev); return 0 ;;
-    gpu) ;;
-    *) warn "LLMSERVER_SANDBOX_DEV must be gpu or all; using gpu" ;;
-  esac
-  SB_DEV=(--dev /dev)
-  for p in /dev/nvidia* /dev/dri /dev/kfd /dev/dxg /dev/infiniband; do
-    [[ -e $p ]] && SB_DEV+=(--dev-bind "$p" "$p")
-  done
   return 0
 }
 sandbox_plan() {  # engine -> SANDBOX_ARGV (empty when not sandboxed), SANDBOX_NOTE, SANDBOX_KIND
@@ -8689,16 +8794,16 @@ sandbox_plan() {  # engine -> SANDBOX_ARGV (empty when not sandboxed), SANDBOX_N
   [[ ${CFG[SANDBOX]} == off ]] && { SANDBOX_NOTE="sandbox: off (LLMSERVER_SANDBOX=off)"; return 0; }
   if ! sandbox_works; then
     if [[ ${CFG[SANDBOX]} == on ]]; then
-      die "LLMSERVER_SANDBOX=on, but bubblewrap does not work here ($(have bwrap && echo 'user namespaces are not allowed' || echo 'bwrap is not installed')); nothing was stopped"
+      die "LLMSERVER_SANDBOX=on, but the sandbox does not work here ($(sandbox_why)); nothing was stopped. To run engines without it: '$PROG config set sandbox off'"
     fi
     SANDBOX_NOTE="sandbox: not available ($(have bwrap && echo 'user namespaces are not allowed' || echo 'install bubblewrap to get it')); the engine runs with your full user rights"
-    [[ $SEC_LEVEL == strict ]] && warn "$SANDBOX_NOTE"
+    # strict: an engine bug (a malformed GGUF, say) must not reach ~/.llmserver and your files either
+    [[ $SEC_LEVEL == strict ]] && die "the strict level runs engines only in the sandbox, which does not work here ($(sandbox_why)). To run without it: '$PROG config set sandbox off'"
     return 0
   fi
   cache=$state_dir/sandbox/$e
   (umask 077; mkdir -p "$cache")
-  sandbox_gpu_devs
-  sandbox_base "${SB_DEV[@]}"
+  sandbox_base --dev-bind /dev /dev
   SANDBOX_ARGV=("${SB_BASE[@]}" --bind "$cache" "$HOME/.cache"
     --ro-bind-try "$lhome/engines" "$lhome/engines" --ro-bind-try "$lhome/python" "$lhome/python")   # the software only: never the settings, key, logs or records
   [[ -d $hub ]] && SANDBOX_ARGV+=(--ro-bind "$hub" "$hub")
@@ -8721,26 +8826,12 @@ sandbox_plan() {  # engine -> SANDBOX_ARGV (empty when not sandboxed), SANDBOX_N
     S_ENV+=("OLLAMA_MODELS=$store")
   fi
   S_ENV+=("HF_HUB_CACHE=$hub" "XDG_CACHE_HOME=$HOME/.cache" "TRITON_CACHE_DIR=$HOME/.cache/triton" "CUDA_CACHE_PATH=$HOME/.cache/nv")
-  ENG_UNSET+=(HF_TOKEN HUGGING_FACE_HUB_TOKEN)   # engines serve offline and need no Hugging Face token
   for d in $(setting LLMSERVER_SANDBOX_RW ""); do   # extra writable folders the administrator chose
     if [[ $d == /* && -d $d ]]; then SANDBOX_ARGV+=(--bind "$d" "$d"); else warn "LLMSERVER_SANDBOX_RW: '$d' is not an existing absolute folder; ignored"; fi
   done
   SANDBOX_ARGV+=(--)
   SANDBOX_KIND=bwrap
-  SANDBOX_NOTE="sandbox: bubblewrap (read-only system, empty home, no other disks under /mnt or /media, $([[ ${SB_DEV[0]} == --dev ]] && echo 'GPU devices only' || echo 'all of /dev'), own processes only, no session sockets, no llmserver settings or key, model files read-only)"
-}
-vllm_flashinfer_env() {  # S_ENV: turn off vLLM's FlashInfer sampler when its kernels can be neither loaded nor built
-  # A managed CUDA build without FlashInfer's precompiled kernels (KERNELS=none: none were published for its
-  # PyTorch, or they did not install) compiles them at the first start, with nvcc and ninja. Without those,
-  # vLLM fails in its warm-up ("No such file or directory: 'ninja'"). Its own PyTorch sampler works without them.
-  local meta
-  [[ -v VLLM_USE_FLASHINFER_SAMPLER || -v ENVF[VLLM_USE_FLASHINFER_SAMPLER] ]] && return 0   # yours wins
-  [[ $(engine_source vllm) == managed ]] || return 0
-  meta=$(comp_meta vllm && printf '%s %s\n' "${CM[VARIANT]-}" "${CM[KERNELS]:-none}") || return 0   # (a subshell: CM stays)
-  [[ $meta == "cuda none" ]] || return 0
-  if have ninja && { have nvcc || [[ -x ${CUDA_HOME:-/usr/local/cuda}/bin/nvcc ]]; }; then return 0; fi
-  S_ENV+=(VLLM_USE_FLASHINFER_SAMPLER=0)
-  info "vLLM: FlashInfer's precompiled kernels are not installed and nvcc or ninja is missing, so its FlashInfer sampler is off (VLLM_USE_FLASHINFER_SAMPLER=0; set it yourself to override)"
+  SANDBOX_NOTE="sandbox: bubblewrap (read-only system, empty home, own processes only, no session sockets, no llmserver settings or key, model files read-only)"
 }
 model_role() {  # -> rerank or embedding when the engine flags make this model a reranker or an embedding server (not for chat)
   local t
@@ -8781,8 +8872,7 @@ build_command() {  # ENGINE MODEL HOST PORT CTX EXTRA pass[] and the checked rec
       [[ $T_RCOK == 1 ]] && ! user_wants_rc && S_ARGV+=(--trust-remote-code)
       [[ $CTX != auto ]] && S_ARGV+=(--max-model-len "$CTX")
       S_ARGV+=("${AUTO_FLAGS[@]}" "${USER_FLAGS[@]}")
-      S_ENV+=(HF_HUB_OFFLINE=1)
-      vllm_flashinfer_env ;;
+      S_ENV+=(HF_HUB_OFFLINE=1) ;;
     ollama)
       for t in "${extra_arr[@]}" "${pass[@]}"; do
         [[ $t =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "'ollama serve' takes no flags; '$t' must be a KEY=VALUE setting such as OLLAMA_NUM_PARALLEL=2"
@@ -8908,7 +8998,8 @@ ask() {  # prompt default -> REPLY (EOF or --yes takes the default)
   [[ -n $REPLY ]] || REPLY=${2-}
 }
 run_setup() {
-  local e n i names=(llama vllm ollama) engines=() defnums="" def host port auth=auto allow=0 ctx attach="" maxm evict
+  local e n i names=(llama vllm ollama) engines=() defnums="" def host port auth=${CFG[AUTH]} allow=0 ctx attach="" maxm evict
+  [[ $auth == none ]] && auth=key   # a rerun asks again before the key is dropped
   local -A label=(
     [llama]="llama.cpp   GGUF models; NVIDIA, AMD or CPU; can split a model between GPU and CPU"
     [vllm]="vLLM        Hugging Face models; NVIDIA (CUDA) or AMD (ROCm); everything on the GPU"
@@ -9013,12 +9104,32 @@ run_setup() {
   ask "Eviction" "$evdef"
   case $REPLY in 2) evict=lru ;; 3) evict=never ;; *) evict=ask ;; esac
 
+  local lvl=${CFG[SECURITY]}
+  sec_floor; [[ $SEC_FLOOR == strict ]] && lvl=strict
+  echo >&2; echo "Security (the defaults are sandbox on, security strict, auth key; '$PROG config set' changes them):" >&2
+  printf '  %-17s %s\n' "sandbox ${CFG[SANDBOX]}" "$([[ ${CFG[SANDBOX]} == off ]] && echo 'engines run with your full user rights' || echo 'engines and Open WebUI run in bubblewrap: read-only system, empty home, no llmserver keys')" \
+    "security $lvl" "$([[ $lvl == strict ]] && echo "every model is checked, then needs '$PROG trust approve MODEL' before its first download" || echo 'models that pass the checks download and start without an approval')" \
+    "auth $auth" "$(case $auth in key) echo "every client needs the API key, also on this computer ('$PROG env MODEL' prints it)" ;; auto) echo 'clients on the network need the API key; this computer does not' ;; *) echo 'no API key' ;; esac)" >&2
+  if [[ -n $(yara_rules) ]]; then
+    printf '  %-17s %s\n' "yara rules" "$(yara_rules)$(have yara && echo ': run on downloaded code and text' || echo ": yara is not installed, so they do not run ($(pkg_hint yara))")" >&2
+  elif [[ $(setting LLMSERVER_YARA_RULES "$YARA_DEFAULT") != off ]]; then
+    printf '  %-17s %s\n' "yara rules" "none yet: put .yar files in $YARA_DEFAULT (root-owned) and they run on downloaded code and text" >&2
+  fi
+  if [[ ${CFG[SANDBOX]} != off ]] && ! sandbox_works; then
+    echo >&2; echo "The sandbox does not work here: $(sandbox_why)." >&2
+    echo "  1) keep the sandbox; no engine starts until it works (recommended)" >&2
+    echo "  2) run without it: sandbox off and security standard (engines get your full user rights, with ~/.llmserver)" >&2
+    ask "Sandbox" 1
+    if [[ $REPLY == 2 ]]; then CFG[SANDBOX]=off CFG[SECURITY]=standard
+    else warn "no engine starts until the sandbox works: $(sandbox_why)"; fi
+  fi
+
   mkdir -p "$config_dir" "$state_dir"
   chmod 700 "$config_dir" 2>/dev/null || true
   CFG[ENGINES]="${engines[*]}" CFG[DEFAULT_ENGINE]=$def CFG[HOST]=$host CFG[PORT]=$port CFG[AUTH]=$auth
   CFG[ALLOW_INSECURE]=$allow CFG[CTX]=$ctx CFG[OLLAMA_ATTACH]=$attach CFG[MAX_MODELS]=$maxm CFG[EVICT]=$evict
   write_env_file
-  log_write info "setup: engines=${engines[*]} host=$host port=$port auth=$auth ctx=$ctx max_models=$maxm evict=$evict"
+  log_write info "setup: engines=${engines[*]} host=$host port=$port auth=$auth ctx=$ctx max_models=$maxm evict=$evict sandbox=${CFG[SANDBOX]} security=${CFG[SECURITY]}"
   if [[ ! -e $models_file ]]; then
     {
       echo "# llmserver menu: one '[engine:]model [extra engine flags]' per line; # starts a comment."
@@ -9067,7 +9178,6 @@ run_setup() {
   [[ $auth != none ]] && ! is_loopback "$host" && ensure_key
   info "wrote $env_file ('$PROG config' shows and changes the settings)"
   local todo=()
-  skillspector_enabled && ! skillspector_installed && [[ ${CFG[SKILLSPECTOR]} == auto ]] && todo+=(skillspector)   # part of the install: skills get its checks
   for e in "${engines[@]}"; do
     [[ $e == ollama && -n $attach ]] && continue
     engine_installed "$e" && continue
@@ -9279,6 +9389,10 @@ run_uninstall() {
     flock -w 30 9 || die "another $PROG is starting or stopping a model; try again when it has finished"
   fi
 
+  [[ -d $state_dir ]] && : > "$state_dir/uninstalling"   # the boot unit's stop step then leaves everything to this run
+  if [[ -f /etc/systemd/system/llmserver.service ]] && grep -q -- "$SELF" /etc/systemd/system/llmserver.service 2>/dev/null; then
+    warn "the system unit /etc/systemd/system/llmserver.service starts this llmserver; remove it as root: 'sudo systemctl disable llmserver.service && sudo rm /etc/systemd/system/llmserver.service'"
+  fi
   # 1. the service first, so nothing restarts what is stopped next
   if ((${#units[@]})); then
     if have systemctl; then
@@ -9683,11 +9797,6 @@ MENU, SELF, BASH = E.get('GW_MENU', ''), E.get('GW_SELF', ''), E.get('GW_BASH', 
 START_TIMEOUT = int(E.get('GW_START_TIMEOUT') or 1020)
 ROUTES = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
 RERANK = ('/v1/rerank', '/rerank', '/v1/reranking')   # to a reranker (a llama.cpp model started with --reranking)
-# which servers each endpoint may reach, by the ROLE in their record ('' = a chat model). An embedding-only
-# server never gets a chat request, and a reranker gets only reranking.
-ELIGIBLE = {'/v1/chat/completions': ('',), '/v1/completions': ('',), '/v1/responses': ('',),
-            '/v1/embeddings': ('', 'embedding')}
-ELIGIBLE.update({p: ('rerank',) for p in RERANK})
 MAX_BODY = 64 << 20
 SLOTS = threading.BoundedSemaphore(int(E.get('GW_MAX_CONN') or 64))
 LOCK = threading.Lock()                           # the shared counters
@@ -9841,9 +9950,8 @@ class H(BaseHTTPRequestHandler):
         except (ValueError, OSError): return self.error(400, 'the request body is not JSON')
         if not isinstance(body, dict): return self.error(400, 'the request body is not a JSON object')
         role = 'rerank' if path in RERANK else None
-        roles = ELIGIBLE[path]
         def pick():
-            return {k: v for k, v in backends().items() if v['role'] in roles}
+            return {k: v for k, v in backends().items() if (v['role'] == 'rerank') == (role == 'rerank') or (path == '/v1/embeddings' and v['role'] == 'embedding')}
         b = pick(); want = body.get('model')
         if not want and len(b) == 1: want = next(iter(b))
         if want not in b and role is None:
@@ -9957,6 +10065,7 @@ cmd_gateway() {
         echo "gateway: running at $(gateway_url), pid ${ST[PID]}, $n model(s) behind it"
       else echo "gateway: not running ('$PROG gateway start')"; fi ;;
   esac
+  [[ $sub == status ]] || boot_snapshot
   return 0
 }
 # Open WebUI: a web chat for people on the network, installed like everything else (pinned,
@@ -10065,22 +10174,20 @@ install_webui() {
 # ---- SearXNG ----
 searxng_dir() { printf '%s\n' "$lhome/tools/searxng/${PIN[searxng]:0:12}"; }
 searxng_installed() { [[ -x $(searxng_dir)/venv/bin/granian && -f $(searxng_dir)/src/searx/webapp.py ]]; }
-src_treehash() {  # dir package-folder file... -> SHA-256 over the package folder and the named files: a source pin,
-  # whichever way the source came (archive or git)
-  "$(helper_python)" -I - "$@" <<'PY'
+searxng_treehash() {  # dir -> SHA-256 over searx/ and the requirements: the pin, whichever way the source came
+  "$(helper_python)" -I - "$1" <<'PY'
 import hashlib, os, sys
-root, pkg, files, out = sys.argv[1], sys.argv[2], sys.argv[3:], []
-for dp, dns, fns in os.walk(os.path.join(root, pkg)):
+root, out = sys.argv[1], []
+for dp, dns, fns in os.walk(os.path.join(root, 'searx')):
     for fn in fns:
         p = os.path.join(dp, fn)
         h = 'link:' + os.readlink(p) if os.path.islink(p) else hashlib.sha256(open(p, 'rb').read()).hexdigest()
         out.append('%s  %s\n' % (h, os.path.relpath(p, root)))
-for f in files:
+for f in ('requirements.txt', 'requirements-server.txt', 'LICENSE'):
     out.append('%s  %s\n' % (hashlib.sha256(open(os.path.join(root, f), 'rb').read()).hexdigest(), f))
 print(hashlib.sha256(''.join(sorted(out)).encode()).hexdigest())
 PY
 }
-searxng_treehash() { src_treehash "$1" searx requirements.txt requirements-server.txt LICENSE; }   # dir -> the SearXNG pin
 install_searxng() {
   local c d st py lock got
   c=${PIN[searxng]} d=$(searxng_dir) py=$(pin python_engine)
@@ -10455,7 +10562,7 @@ webui_start() {
       --ro-bind "$webui_home/models" "$webui_home/models" --bind "$webui_home/data" "$webui_home/data" --bind "$webui_home/home" "$webui_home/home")
     [[ -n ${CFG[WEBUI_TLS_CERT]} ]] && sb+=(--ro-bind "${CFG[WEBUI_TLS_CERT]}" "${CFG[WEBUI_TLS_CERT]}" --ro-bind "${CFG[WEBUI_TLS_KEY]}" "${CFG[WEBUI_TLS_KEY]}")
     mapfile -t -O "${#sb[@]}" sb < <(ca_binds); sb+=(--)
-  elif [[ ${CFG[SANDBOX]} == on ]]; then die "LLMSERVER_SANDBOX=on, but bubblewrap does not work here"; fi
+  elif [[ ${CFG[SANDBOX]} == on ]]; then die "LLMSERVER_SANDBOX=on, but the sandbox does not work here ($(sandbox_why)); Open WebUI did not start"; fi
   if ((need_admin)); then
     # the first account becomes the admin. Make it here, from the terminal, before Open WebUI listens;
     # without it, only this computer may reach the page, so nobody on the network can take that account
@@ -10552,6 +10659,7 @@ cmd_webui() {
       [[ -d $terminal_home/home ]] && echo "  terminal workspace: $terminal_home/home (not in backups); log: $logs_dir/terminal.log"
       cmd_gateway_status_line ;;
   esac
+  [[ $sub == status ]] || boot_snapshot
   return 0
 }
 cmd_gateway_status_line() { if svc_alive gateway; then echo "  gateway: $(gateway_url), pid ${ST[PID]}"; else echo "  gateway: not running"; fi; }
@@ -10649,10 +10757,12 @@ UNIT
 cmd_autostart() {
   local w u units=() d
   d=$(as_dir)
-  have systemctl || die "autostart needs systemd user services (systemctl), which this system does not have"
+  ((opt_system_unit)) && [[ " ${config_args[*]} " != *" boot "* ]] && die "--system-unit only applies to '$PROG autostart on|off boot'"
+  ((opt_system_unit)) || have systemctl || die "autostart needs systemd user services (systemctl), which this system does not have"
   case $sub in
     list)
       mapfile -t units < <(u_unit_instances)
+      boot_unit_line
       [[ -f $d/llmserver-webui.service ]] && echo "Open WebUI starts automatically ('$PROG autostart off webui' stops that)"
       ((${#units[@]})) || { info "no model starts automatically; '$PROG autostart on MODEL' adds one"; return 0; }
       echo "Models that start automatically:"
@@ -10664,6 +10774,7 @@ cmd_autostart() {
       ((${#config_args[@]})) || die "say which model: '$PROG autostart $sub MODEL...' (a menu number or a name)"
       for w in "${config_args[@]}"; do
         if [[ $w == webui ]]; then as_webui "$sub"; continue; fi
+        if [[ $w == boot ]]; then if [[ $sub == on ]]; then boot_on; else boot_off; fi; continue; fi
         if [[ $w =~ ^[0-9]+$ ]]; then ((10#$w >= 1 && 10#$w <= ${#specs[@]})) || die "no menu entry $w"; w=${specs[10#$w - 1]}
         else parse_spec "$w" || die "$R_ERR"; w=$R_SPEC; fi
         u=$(as_unit "$w")
@@ -10681,6 +10792,274 @@ cmd_autostart() {
         log_write info "autostart $sub: $w"
       done
       if [[ $sub == off && -z $(u_unit_instances) ]]; then rm -f -- "$d/llmserver@.service"; systemctl --user daemon-reload >/dev/null 2>&1 || true; fi ;;
+  esac
+  return 0
+}
+
+# ---- start at boot what was running before: 'llmserver boot', 'autostart on boot' -----
+# state/boot-set lists what runs now: the models (oldest first, with their context and draft), the
+# gateway and Open WebUI. Every start and stop rewrites it, so it is right after a crash or a power
+# cut too, and at shutdown llmserver need not be the last to see the models (systemd may stop the
+# models started from a login shell first). Models a service started for itself (the gateway's
+# autoload, Open WebUI's reranker) are left out: the service starts them again. While the boot
+# unit starts or stops things (_LLMSERVER_BOOT=1) the set is not rewritten, so a model that fails
+# at boot stays in it for the next boot.
+boot_set_file=$state_dir/boot-set
+boot_log_file=$lhome/boot.log
+boot_snapshot() {  # rewrite the boot set from what runs now
+  [[ -n ${_LLMSERVER_BOOT-} || ! -d $state_dir ]] && return 0
+  local f rows=() g gmax=-1 u tmp
+  running_scan
+  for f in "${R_FILES[@]}"; do
+    load_rec "$f" || continue
+    [[ -n ${ST[BY]-} || ${ST[ROLE]-} == rerank ]] && continue
+    rows+=("${ST[STARTED]:-0}"$'\t'"model"$'\t'"${ST[SPEC]}"$'\t'"${ST[CTX]-}"$'\t'"${ST[DRAFT]-}")
+    for u in ${ST[MEAS]//,/ } ${ST[EST]//,/ }; do g=${u%%:*}; [[ $g =~ ^[0-9]+$ ]] && ((g > gmax)) && gmax=$g; done
+  done
+  tmp=$boot_set_file.tmp.$$
+  { printf '# what llmserver ran on %s; %s boot start starts it again\n' "$(date '+%F %T %Z')" "$PROG"
+    printf 'saved\t%s\n' "$(date +%s)"
+    printf 'gpus\t%s\n' "$((gmax + 1))"
+    ((${#rows[@]})) && printf '%s\n' "${rows[@]}" | sort -n | cut -f2-
+    if svc_alive gateway; then echo gateway; fi
+    if svc_alive webui; then echo webui; fi
+  } > "$tmp" || { rm -f -- "$tmp"; return 0; }
+  mv -f -- "$tmp" "$boot_set_file"
+  return 0
+}
+boot_snapshot_if_new() {  # when the unit is turned on: record what runs, but never replace a saved set with nothing
+  running_scan
+  if [[ ! -s $boot_set_file ]] || ((${#R_FILES[@]})) || svc_alive gateway || svc_alive webui; then boot_snapshot; fi
+}
+boot_set_lines() {  # -> the items of the boot set, one per line, in the order they start
+  [[ -r $boot_set_file ]] && grep -E '^(model|gateway|webui)' "$boot_set_file"
+  return 0
+}
+boot_set_summary() {  # -> "2 models, the gateway, Open WebUI" or "nothing"
+  local m g w out=""
+  m=$(boot_set_lines | grep -c '^model' || true); g=$(boot_set_lines | grep -c '^gateway' || true); w=$(boot_set_lines | grep -c '^webui' || true)
+  ((m)) && out="$m model$( ((m > 1)) && echo s)"
+  ((g)) && out+="${out:+, }the gateway"
+  ((w)) && out+="${out:+, }Open WebUI"
+  printf '%s\n' "${out:-nothing}"
+}
+boot_wait_gpus() {  # want -> waits up to 120s for the driver to show that many GPUs; prints the outcome
+  local want=$1 t=0
+  ((want > 0)) || { echo "no GPU needed"; return 0; }
+  while :; do
+    detect_hw force 2>/dev/null || true
+    ((${#G_VENDOR[@]} >= want)) && { echo "${#G_VENDOR[@]} found$( ((t)) && echo " after ${t}s")"; return 0; }
+    ((t >= 120)) && { echo "${#G_VENDOR[@]} of $want found after 120s; starting anyway"; return 0; }
+    sleep 5; t=$((t + 5))
+  done
+}
+boot_run() {  # label argv...: run llmserver, write one line to the boot log on fd 5; status of the run
+  local what=$1 out rc t0=$SECONDS why fallback
+  shift
+  if out=$("$BASH" "$SELF" "$@" </dev/null 2>&1 6>&-); then rc=0; else rc=$?; fi
+  if ((rc == 0)); then printf '[ ok     ] %s (%ss)\n' "$what" "$((SECONDS - t0))" >&5
+  else
+    why=$(grep -E 'error:|warning:' <<<"$out" | tail -n 2 | sed -e "s/^$PROG: //" -e 's/\x1b\[[0-9;]*m//g' | paste -sd' ' -)
+    case $rc in
+      3) why+=" (the security checks refused it)" ;;
+      4) why+=" (it needs an answer: start it once in a terminal with '$PROG ${1}')" ;;
+    esac
+    fallback="see '$PROG log --errors'"
+    printf '[ FAILED ] %s: exit %s: %s\n' "$what" "$rc" "${why:-$fallback}" >&5
+  fi
+  return "$rc"
+}
+boot_lock() {  # take state/boot.lock on fd 6 (waiting up to $1 seconds); a start and a stop never overlap
+  have flock || return 0
+  exec 6> "$state_dir/boot.lock"
+  flock -w "$1" 6
+}
+boot_start() {  # what the boot unit runs: start the boot set, then write boot.log
+  local line kind spec ctx draft args=() n=0 ok=0 want=0 saved
+  export _LLMSERVER_BOOT=1
+  mkdir -p "$state_dir"
+  boot_lock 0 || die "a boot start or stop is already running"
+  rm -f -- "$state_dir/boot-stop"
+  for n in 2 1; do [[ -f $boot_log_file.$n ]] && mv -f -- "$boot_log_file.$n" "$boot_log_file.$((n + 1))"; done
+  [[ -f $boot_log_file ]] && mv -f -- "$boot_log_file" "$boot_log_file.1"
+  n=0
+  (umask 077; : > "$boot_log_file")
+  exec 5>> "$boot_log_file"
+  printf 'llmserver %s boot on %s, %s (home %s)\n' "$VERSION" "$(hostname 2>/dev/null || echo localhost)" "$(date '+%F %T %Z')" "$lhome" >&5
+  if [[ ! -s $boot_set_file ]]; then
+    printf 'nothing to start: no boot set yet (it is written when a model, the gateway or Open WebUI starts or stops)\n' >&5
+    exec 5>&-; log_write info "boot: no boot set"; return 0
+  fi
+  saved=$(awk -F'\t' '$1 == "saved" {print $2}' "$boot_set_file"); want=$(awk -F'\t' '$1 == "gpus" {print $2}' "$boot_set_file")
+  printf 'boot set: %s, saved %s\n' "$(boot_set_summary)" "$( [[ $saved =~ ^[0-9]+$ ]] && date -d "@$saved" '+%F %T %Z' || echo '(unknown time)')" >&5
+  printf 'GPUs: %s\n\n' "$(boot_wait_gpus "${want:-0}")" >&5
+  while IFS=$'\t' read -r kind spec ctx draft; do
+    if [[ -e $state_dir/boot-stop ]]; then printf '[ STOPPED] a boot stop came: the rest was not started\n' >&5; break; fi
+    n=$((n + 1))
+    case $kind in
+      model)
+        if rec_find "$spec" >/dev/null 2>&1; then printf '[ ok     ] model %s (already running)\n' "$spec" >&5; ok=$((ok + 1)); continue; fi
+        args=("$spec")
+        [[ $ctx =~ ^[0-9]+$ ]] && args+=(--ctx "$ctx")
+        [[ $draft == *" x"* ]] && args+=(--draft "${draft% x*}" --draft-n "${draft##* x}")
+        boot_run "model $spec" "${args[@]}" && ok=$((ok + 1)) ;;
+      gateway)
+        if svc_alive gateway; then printf '[ ok     ] gateway (already running)\n' >&5; ok=$((ok + 1))
+        else boot_run gateway gateway start && ok=$((ok + 1)); fi ;;
+      webui)
+        if svc_alive webui; then printf '[ ok     ] Open WebUI (already running)\n' >&5; ok=$((ok + 1))
+        else boot_run "Open WebUI" webui start && ok=$((ok + 1)); fi ;;
+    esac
+  done < <(boot_set_lines)
+  printf '\nresult: %s of %s started\n\n--- status after the boot ---\n' "$ok" "$n" >&5
+  { "$BASH" "$SELF" ps 2>&1 6>&- || true
+    if webui_installed || [[ -n $(tool_versions webui) ]]; then echo; "$BASH" "$SELF" webui status 2>&1 6>&- || true
+    else echo; "$BASH" "$SELF" gateway status 2>&1 6>&- || true; fi
+  } | sed 's/\x1b\[[0-9;]*m//g' >&5
+  exec 5>&-
+  log_write info "boot: $ok of $n started; see $boot_log_file"
+  info "boot: $ok of $n started; $boot_log_file has the details"
+  return 0
+}
+boot_stop() {  # what the boot unit runs at shutdown: stop everything; the boot set is kept
+  [[ -d $lhome && ! -e $state_dir/uninstalling ]] || return 0
+  export _LLMSERVER_BOOT=1
+  : > "$state_dir/boot-stop"   # a boot start that runs now stops after its current item
+  boot_lock 900 || warn "a boot start did not finish in 15 minutes; stopping anyway"
+  rm -f -- "$state_dir/boot-stop"
+  svc_alive webui && { "$BASH" "$SELF" webui stop </dev/null 2>&1 6>&- || true; }
+  running_scan
+  ((${#R_FILES[@]})) && { "$BASH" "$SELF" stop all </dev/null 2>&1 6>&- || true; }
+  svc_alive gateway && { "$BASH" "$SELF" gateway stop </dev/null 2>&1 6>&- || true; }
+  [[ -f $boot_log_file ]] && printf '\nstopped on %s: everything llmserver ran was stopped; the boot set (%s) is kept for the next boot\n' \
+    "$(date '+%F %T %Z')" "$(boot_set_summary)" >> "$boot_log_file"
+  log_write info "boot: stopped everything; the boot set is kept"
+  return 0
+}
+boot_linger() {  # -> yes | no | unknown: does this account's systemd run without a login?
+  local v
+  have loginctl || { echo unknown; return; }
+  v=$(loginctl show-user "${USER:-$(id -un)}" -p Linger 2>/dev/null) || { echo no; return; }
+  [[ ${v#Linger=} == yes ]] && echo yes || echo no
+}
+boot_sys_unit=/etc/systemd/system/llmserver.service
+boot_user_unit() { printf '%s/llmserver.service\n' "$(as_dir)"; }
+boot_unit_text() {  # user|system -> the unit file
+  local self="$BASH $SELF"
+  printf '%s\n' "# made by '$PROG autostart on boot'; '$PROG autostart off boot' removes it" "[Unit]" \
+    "Description=llmserver: start again the models, the gateway and Open WebUI that were running" \
+    "Wants=network-online.target"
+  if [[ $1 == system ]]; then printf '%s\n' "After=network-online.target nvidia-persistenced.service systemd-modules-load.service"
+  else printf '%s\n' "After=network-online.target"; fi
+  printf '%s\n' "" "[Service]" "Type=oneshot" "RemainAfterExit=yes"
+  if [[ $1 == system ]]; then
+    printf '%s\n' "User=$(id -un)" "Group=$(id -gn)" "Environment=HOME=$HOME" "Environment=LLMSERVER_HOME=$lhome"
+  elif [[ ${LLMSERVER_HOME-} ]]; then printf '%s\n' "Environment=LLMSERVER_HOME=$lhome"; fi
+  printf '%s\n' "ExecStart=$self boot start" "ExecStop=$self boot stop" "TimeoutStartSec=infinity" "TimeoutStopSec=300" \
+    "" "[Install]" "WantedBy=$([[ $1 == system ]] && echo multi-user.target || echo default.target)"
+}
+boot_on() {
+  local u f l
+  u=${USER:-$(id -un)}
+  if ((opt_system_unit)); then
+    [[ -f $(boot_user_unit) ]] && die "the user unit is enabled; with both, two units would start the same things. First: '$PROG autostart off boot'"
+    f=$lhome/llmserver.service
+    (umask 022; boot_unit_text system > "$f.tmp.$$") && mv -f -- "$f.tmp.$$" "$f"
+    boot_snapshot_if_new
+    info "wrote the system unit to $f; install it as root:"
+    printf '  sudo install -m 644 %s %s\n  sudo systemctl daemon-reload\n  sudo systemctl enable llmserver.service\n' "$f" "$boot_sys_unit" >&2
+    info "  it runs as $u and, at boot, starts again what runs when the boot set was last written: $(boot_set_summary)"
+    log_write info "autostart on: boot (system unit file written)"
+    return 0
+  fi
+  [[ -f $boot_sys_unit ]] && die "a system unit $boot_sys_unit exists; with both, two units would start the same things. Remove it first: 'sudo systemctl disable llmserver.service && sudo rm $boot_sys_unit'"
+  f=$(boot_user_unit)
+  mkdir -p "${f%/*}"
+  boot_unit_text user > "$f.tmp.$$" && mv -f -- "$f.tmp.$$" "$f"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user enable llmserver.service >/dev/null 2>&1 || die "systemctl could not enable llmserver.service (see 'systemctl --user status llmserver.service')"
+  boot_snapshot_if_new
+  info "at boot, llmserver starts again what was running before (now: $(boot_set_summary)); the results go to $boot_log_file"
+  l=$(boot_linger)
+  if [[ $l != yes ]]; then
+    if have loginctl && loginctl enable-linger "$u" >/dev/null 2>&1 && [[ $(boot_linger) == yes ]]; then info "  linger is on for $u, so it starts at boot without a login"
+    else warn "linger is off for $u, so this starts at login, not at boot. To start at boot: 'sudo loginctl enable-linger $u'"; fi
+  fi
+  [[ -n $(u_unit_instances) || -f $(as_dir)/llmserver-webui.service ]] &&
+    warn "per-model or Open WebUI autostart units are also enabled ('$PROG autostart list'); they start some of the same things. 'autostart off MODEL' / 'autostart off webui' leaves this to the boot unit"
+  log_write info "autostart on: boot (user unit)"
+}
+boot_off() {
+  local f was=0
+  f=$(boot_user_unit)
+  if [[ -f $f ]]; then
+    was=1
+    systemctl --user disable llmserver.service >/dev/null 2>&1 || true
+    rm -f -- "$f" "$(as_dir)/default.target.wants/llmserver.service"; systemctl --user daemon-reload >/dev/null 2>&1 || true
+    info "the boot unit is off: nothing starts at boot (what runs now keeps running)"
+  fi
+  rm -f -- "$lhome/llmserver.service"
+  if [[ -f $boot_sys_unit ]]; then
+    warn "the system unit is installed; remove it as root: 'sudo systemctl disable llmserver.service && sudo rm $boot_sys_unit'"
+  elif ((!was)); then info "the boot unit was not enabled"; fi
+  log_write info "autostart off: boot"
+}
+boot_unit_line() {  # one line for 'autostart list' and 'boot status'
+  if [[ -f $(boot_user_unit) ]]; then
+    echo "At boot: what was running before starts again (user unit llmserver.service, linger $(boot_linger)); now saved: $(boot_set_summary)"
+  elif [[ -f $boot_sys_unit ]]; then
+    echo "At boot: what was running before starts again (system unit $boot_sys_unit); now saved: $(boot_set_summary)"
+  elif [[ -f $lhome/llmserver.service ]]; then
+    echo "At boot: nothing yet; the system unit is written to $lhome/llmserver.service but not installed ('$PROG autostart on boot --system-unit' shows how)"
+  else echo "At boot: nothing starts ('$PROG autostart on boot' starts again what was running before)"; fi
+}
+doctor_model_code() {  # YARA rules, and remote-code models where the sandbox does not work
+  local r n=0 f
+  r=$(yara_rules)
+  if [[ -n $r ]]; then
+    if [[ ! -e $r ]]; then dfind warn scanners "LLMSERVER_YARA_RULES: $r does not exist"
+    elif ! have yara; then dfind warn scanners "YARA rules are in $r, but yara is not installed, so they do not run: $(pkg_hint yara)"
+    elif [[ -n $(find "$r" -maxdepth 1 \( -perm -0002 -o -perm -0020 \) -print -quit 2>/dev/null) ]] ||
+         { [[ $r == /etc/* ]] && [[ -n $(find "$r" -maxdepth 1 ! -user root -print -quit 2>/dev/null) ]]; }; then
+      dfind warn scanners "YARA rules from $r run, but they can be changed by others (group- or world-writable, or not owned by root under /etc), and a changed rule can hide malware; fix with 'sudo chown -R root:root $r; sudo chmod -R go-w $r'"
+    else dfind ok scanners "YARA rules from $r run on downloaded code and text"; fi
+  elif [[ $(setting LLMSERVER_YARA_RULES "$YARA_DEFAULT") == off ]]; then dfind info scanners "YARA rules are off (LLMSERVER_YARA_RULES=off)"
+  else dfind info scanners "no YARA rules: put .yar files in $YARA_DEFAULT (root-owned) to have them run on downloaded code and text"; fi
+  for f in "$trust_rec_dir"/*.json; do [[ -f $f ]] && grep -q '"remote_code_approved": true' "$f" && n=$((n + 1)); done
+  if ((n)) && { [[ ${CFG[SANDBOX]} == off ]] || ! sandbox_works; }; then
+    dfind warn sandbox "$n model(s) with approved code of their own, but the sandbox $([[ ${CFG[SANDBOX]} == off ]] && echo 'is off' || echo 'does not work'): they do not start without '--accept-risk M-NO-SANDBOX'"
+  fi
+  return 0
+}
+doctor_boot() {
+  if [[ -f $(boot_user_unit) && $(boot_linger) == no ]]; then
+    dfind warn boot "the boot unit is on, but linger is off, so it starts at login, not at boot: 'sudo loginctl enable-linger ${USER:-$(id -un)}'"
+  elif [[ -f $(boot_user_unit) || -f $boot_sys_unit ]]; then
+    dfind ok boot "what was running before starts at boot ($(boot_set_summary)); the last boot: $boot_log_file"
+  fi
+  if [[ -f $boot_log_file ]] && grep -q '^\[ FAILED \]' "$boot_log_file"; then
+    dfind warn boot "the last boot did not start everything: $(grep -c '^\[ FAILED \]' "$boot_log_file") failed; see $boot_log_file"
+  fi
+  return 0
+}
+cmd_boot() {
+  local line
+  case $sub in
+    start) boot_start ;;
+    stop) boot_stop ;;
+    save) boot_snapshot; info "saved: $(boot_set_summary); '$PROG boot start' starts it" ;;
+    status)
+      boot_unit_line
+      if [[ -s $boot_set_file ]]; then
+        echo "Boot set ($boot_set_file):"
+        while IFS=$'\t' read -r line; do
+          case $line in model*) IFS=$'\t' read -r _ a b c <<<"$line"; echo "  model $a${b:+  --ctx $b}${c:+  draft $c}" ;; gateway) echo "  the gateway" ;; webui) echo "  Open WebUI" ;; esac
+        done < <(boot_set_lines)
+      else echo "Boot set: none yet (it is written when a model, the gateway or Open WebUI starts or stops)"; fi
+      if [[ -f $boot_log_file ]]; then
+        echo "Last boot ($boot_log_file):"
+        grep -E '^(llmserver .* boot on|result:|\[ FAILED \]|stopped on)' "$boot_log_file" | sed 's/^/  /'
+      else echo "Last boot: no boot.log yet"; fi ;;
   esac
   return 0
 }
@@ -10705,7 +11084,7 @@ cfg_key() {  # a name -> CK (the full variable name) and CK_KIND (llmserver|engi
   [[ $CK == LLMSERVER_SECURITY_FLOOR || $CK == LLMSERVER_SYS_ENV_FILE ]] && die "$CK is for administrators, in $sys_env_file"
   return 0
 }
-cfg_secret() { [[ $1 =~ (TOKEN|KEY|SECRET|PASSWORD) ]]; }
+cfg_secret() { [[ $1 != LLMSERVER_ENGINE_SECRETS && $1 =~ (TOKEN|KEY|SECRET|PASSWORD) ]]; }   # ENGINE_SECRETS holds names only
 cfg_show() {  # name value -> masked when it is a secret
   if cfg_secret "$1" && [[ -n $2 ]]; then printf '%s…(hidden)' "${2:0:4}"; else printf '%s' "$2"; fi
 }
@@ -10757,6 +11136,8 @@ cmd_config() {  # list | get NAME | set NAME VALUE | unset NAME | edit [tuning]
         ((n++)) || echo "Other variables (paths, mirrors, and engine variables passed to every engine):"
         printf '  %-33s %-24s (%s)\n' "$k" "$(cfg_show "$k" "$(setting "$k" "")")" "$(cfg_from "$k")"
       done
+      [[ -v ENVF[LLMSERVER_YARA_RULES] || -v LLMSERVER_YARA_RULES ]] ||
+        printf '  %-33s %-24s %s\n' LLMSERVER_YARA_RULES "$YARA_DEFAULT" "$(yara_has_rules "$YARA_DEFAULT" && echo '(default)' || echo '(default; holds no rules, so none run)')"
       echo "Change one with '$PROG config set NAME VALUE'; '$PROG config edit' opens the file." ;;
     get)
       [[ -n $a ]] || die "say which setting: '$PROG config get NAME'"
@@ -10870,6 +11251,24 @@ with tarfile.open(src) as t:
   info "${C_B}restored${C_0} from $f. The model files stay in their caches (on another computer they download again at the first start); '$PROG doctor' checks the result"
 }
 
+# 2.8.5 made sandbox on and security strict the defaults. A settings file written before then
+# does not name them, so it moves to the new defaults: say so once, with the way back.
+defaults_notice() {
+  local f=$state_dir/notice-2.8.5 n=0 r ch=()
+  ((have_config)) && [[ -r $env_file && -d $state_dir && ! -e $f ]] || return 0
+  [[ -v ENVF[LLMSERVER_SANDBOX] || -v LLMSERVER_SANDBOX ]] || ch+=("sandbox on")
+  [[ -v ENVF[LLMSERVER_SECURITY] || -v LLMSERVER_SECURITY ]] || ch+=("security strict")
+  : > "$f" 2>/dev/null || return 0
+  ((${#ch[@]})) || return 0
+  for r in "$trust_rec_dir"/*.json; do [[ -f $r ]] && grep -q '"status": "accepted"' "$r" && n=$((n + 1)); done
+  warn "llmserver 2.8.5 uses new defaults, and your settings file does not set them: $(printf '%s, ' "${ch[@]}" | sed 's/, $//')."
+  [[ " ${ch[*]} " == *" security strict "* ]] && ((n)) &&
+    warn "  $n checked model(s) need '$PROG trust approve MODEL' before they start again ('$PROG trust list' shows them)"
+  [[ " ${ch[*]} " == *" sandbox on "* ]] && ! sandbox_works && warn "  the sandbox does not work here ($(sandbox_why)), so no engine starts until it does"
+  warn "  To keep the old behaviour: $(printf "'$PROG config set %s'; " "${ch[@]}" | sed -e 's/sandbox on/sandbox auto/' -e 's/security strict/security standard/' -e 's/; $//')"
+  log_write info "notice: new defaults in effect (${ch[*]})"
+}
+
 # ---- main --------------------------------------------------------------------
 load_config
 if [[ $cmd == config ]]; then
@@ -10894,6 +11293,7 @@ fi
 [[ -n $opt_host ]] && CFG[HOST]=$opt_host
 [[ -n $opt_ctx ]] && CFG[CTX]=$opt_ctx
 validate_config
+defaults_notice
 HOST=${CFG[HOST]} PORT=${CFG[PORT]} CTX=${CFG[CTX]}
 case $cmd in
   install) if [[ -n $opt_from ]]; then install_from "$opt_from" "${positional[@]}"; else cmd_install "${positional[@]}"; fi; exit 0 ;;
@@ -10928,6 +11328,7 @@ case $cmd in
   gateway) MUTATING=1; cmd_gateway; exit 0 ;;
   webui) MUTATING=1; cmd_webui; exit 0 ;;
   autostart) MUTATING=1; cmd_autostart; exit 0 ;;
+  boot) [[ $sub == status ]] || MUTATING=1; cmd_boot; exit 0 ;;
   backup) cmd_backup; exit 0 ;;
   restore) MUTATING=1; cmd_restore; exit 0 ;;
 esac
@@ -11034,7 +11435,6 @@ fi
 if [[ -n $RESTART_FILE ]]; then
   P_EVICT=("$RESTART_FILE" "${P_EVICT[@]}")
 fi
-USER_OFFLOAD=0
 optional=$(( ${#P_EVICT[@]} - P_FORCED - (${#RESTART_FILE} > 0 ? 1 : 0) ))
 if [[ $P_STATE == no && -n ${R_ERR:-} && $R_ERR == *MAX_MODELS* ]]; then die "$R_ERR; nothing was changed. Unpin one ('$PROG unpin MODEL') or raise LLMSERVER_MAX_MODELS"; fi
 if ((${#P_EVICT[@]} > (${#RESTART_FILE} > 0 ? 1 : 0))); then
@@ -11064,7 +11464,7 @@ if ((${#P_EVICT[@]} > (${#RESTART_FILE} > 0 ? 1 : 0))); then
         case ${reply,,} in
           y|yes) note "user agreed to stop: $(tr -s ' \n' ' ' <<<"$list")" ;;
           o) [[ -n $alt ]] || die "cancelled; nothing was changed"
-             P_EVICT=("${P_EVICT[@]:0:P_FORCED}"); USER_OFFLOAD=1; note "user chose CPU offload instead of evicting" ;;
+             P_EVICT=("${P_EVICT[@]:0:P_FORCED}"); note "user chose CPU offload instead of evicting" ;;
           *) die "cancelled; nothing was changed" ;;
         esac
       else
@@ -11073,7 +11473,6 @@ if ((${#P_EVICT[@]} > (${#RESTART_FILE} > 0 ? 1 : 0))); then
       fi ;;
   esac
 fi
-APPROVED_EVICT=("${P_EVICT[@]}")   # what this run may stop: the start re-plans under the lock and stays inside it
 sim_evict "${P_EVICT[@]}"
 advise "$ENGINE" "$MODEL" place "$CTX" ||
   die "$SPEC will not run well enough on this machine now (VRAM_GUARD=${CFG[VRAM_GUARD]}); nothing was downloaded or stopped. '$PROG capacity' shows what is using the GPUs; --no-vram-guard tries anyway"
@@ -11154,8 +11553,46 @@ prepare_command() {  # from F_* and PLACE_IDX: context, offload, splitting, GPU 
   build_command
   S_ENV+=("${VIS_ENV[@]}" "${TUNE_ENV[@]}")
   sandbox_plan "$ENGINE"
+  engine_secrets
+  remote_code_needs_sandbox
   apply_auth
   preflight_flags
+}
+# Engines serve checked files offline: they need no Hugging Face token, and a model's code (or a
+# template, or an engine bug) must not get one, nor any other credential from llmserver.env. Those
+# are left out, sandbox or not; the engine's own API key comes later, from apply_auth.
+readonly SECRET_NAME_RE='(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?)(_|$)|API_?KEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY'
+engine_secrets() {
+  local v kept=() left=()
+  ENG_UNSET+=(HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACEHUB_API_TOKEN HF_API_TOKEN HF_HUB_TOKEN HF_TOKEN_PATH)
+  S_ENV+=(HF_TOKEN_PATH=/dev/null HF_HUB_DISABLE_IMPLICIT_TOKEN=1)
+  for v in "${!ENVF[@]}"; do
+    [[ $v == LLMSERVER_* ]] && { ENG_UNSET+=("$v"); continue; }   # llmserver's own settings: not the engine's business
+    [[ $v =~ $SECRET_NAME_RE ]] || continue
+    if [[ " $(setting LLMSERVER_ENGINE_SECRETS "") " == *" $v "* && ! $v =~ ^(HF_|HUGGING) ]]; then kept+=("$v"); continue; fi
+    ENG_UNSET+=("$v"); left+=("$v")
+  done
+  ((${#left[@]})) && note "not given to the engine: ${left[*]} (secrets from llmserver.env; LLMSERVER_ENGINE_SECRETS lets one through)"
+  ((${#kept[@]})) && note "given to the engine, as LLMSERVER_ENGINE_SECRETS asks: ${kept[*]}"
+  return 0
+}
+# A model's own Python code runs inside vLLM. Without the sandbox it has your user rights: it can read
+# ~/.llmserver (the API key, settings and tokens, the check records) and every file of yours, and
+# change them. So remote code runs only in the sandbox, unless you accept that for one start.
+remote_code_needs_sandbox() {
+  [[ $ENGINE == vllm ]] || return 0
+  [[ $T_RCOK == 1 ]] || user_wants_rc || return 0
+  [[ $SANDBOX_KIND == bwrap ]] && return 0
+  local why=${SANDBOX_NOTE#sandbox: }
+  why=${why%%;*}
+  if [[ $SEC_LEVEL == strict ]]; then
+    trust_exit 3 "this model runs its own Python code, which runs only in the sandbox at the strict level, and here: $why [M-NO-SANDBOX]"
+  elif [[ " ${opt_accept[*]} " == *" M-NO-SANDBOX "* ]]; then
+    warn "this model's own code runs WITHOUT the sandbox ($why): it can read and change ~/.llmserver and all your files [M-NO-SANDBOX accepted]"
+    log_write warn "remote code without the sandbox accepted for $SPEC"
+  else
+    trust_exit 3 "this model runs its own Python code, and the sandbox is not available here ($why), so that code would have your full user rights, with ~/.llmserver and its keys. Install bubblewrap (see '$PROG doctor'), or accept it for this start: --accept-risk M-NO-SANDBOX [M-NO-SANDBOX]"
+  fi
 }
 for v in CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES; do
   [[ -v $v ]] && note "$v=${!v} was inherited; models are placed only on the GPUs it allows"
@@ -11176,42 +11613,25 @@ fi
 
 # ---- start -------------------------------------------------------------------
 mkdir -p "$state_dir" "$log_dir" "$run_dir"
-replan_locked() {  # under the start lock: plan again from what runs now. The plan above was made before the
-  # check and the download, without the lock, so another start may have finished meanwhile and taken the
-  # port, GPU memory or a MAX_MODELS slot, and released the lock again: re-plan every time, not only after a wait.
-  local sig0 sig1 f e ok
-  sig0="$PORT|${PLACE_IDX[*]}|${P_EVICT[*]}|$F_RATING|${F_CTX-}"
-  running_scan
-  if [[ -z $RESTART_FILE ]] && f=$(rec_find "$SPEC"); then
-    load_rec "$f"; info "$SPEC was started meanwhile by another $PROG; it is running at $(rec_url)"; exit 0
-  fi
-  if [[ -n $RESTART_FILE && ! -e $RESTART_FILE ]]; then RESTART_FILE=""; fi   # stopped meanwhile: a plain start now
-  if ((!ATTACHED)); then pick_port "$SPEC" "${opt_port:-$PORT_TOKEN}"; fi
-  plan_start "$ENGINE" "$MODEL" "$CTX"
-  if [[ $P_STATE == no && ${R_ERR:-} == *MAX_MODELS* ]]; then die "$R_ERR (another start took the slot meanwhile); nothing was changed"; fi
-  if { ((opt_offload)) || ((USER_OFFLOAD)); } && [[ $P_STATE == evict ]]; then P_EVICT=("${P_EVICT[@]:0:P_FORCED}"); P_STATE=offload; fi
-  [[ -n $RESTART_FILE ]] && P_EVICT=("$RESTART_FILE" "${P_EVICT[@]}")
-  if [[ $evict_policy != lru ]]; then   # never stop a model the user (or the policy) did not agree to
-    for e in "${P_EVICT[@]}"; do
-      ok=0; for f in "${APPROVED_EVICT[@]}"; do [[ $f == "$e" ]] && { ok=1; break; }; done
-      ((ok)) || die "the running models changed while $SPEC was being prepared, and it would now need $(load_rec "$e" && echo "${ST[SPEC]}" || echo 'another model') stopped; nothing was changed. Run the command again"
-    done
-  fi
-  sim_evict "${P_EVICT[@]}"; advise "$ENGINE" "$MODEL" place "$CTX" 2 || die "$F_MSG (the running models changed meanwhile); nothing was changed"
-  sig1="$PORT|${PLACE_IDX[*]}|${P_EVICT[*]}|$F_RATING|${F_CTX-}"
-  if [[ $sig1 != "$sig0" ]]; then
-    info "the running models changed while $SPEC was being prepared; planned again (port $PORT${PLACE_IDX[*]:+, GPU ${PLACE_IDX[*]}})"
-    PLAN_IDX=("${PLACE_IDX[@]}")
-    prepare_command
-  fi
-}
 if have flock; then
   exec 9> "$lock_file"
   if ! flock -n 9; then
     info "$(lock_owner) is starting or stopping a model; waiting for it (up to 10 minutes)"
     flock -w 600 9 || die "gave up waiting for $(lock_owner); nothing was changed"
+    # the other run may have changed what is running, and taken the port: plan again
+    running_scan
+    if [[ -z $RESTART_FILE ]] && f=$(rec_find "$SPEC"); then
+      load_rec "$f"; info "$SPEC was started meanwhile by the other $PROG; it is running at $(rec_url)"; exit 0
+    fi
+    if ((!ATTACHED)); then pick_port "$SPEC" "${opt_port:-$PORT_TOKEN}"; fi
+    plan_start "$ENGINE" "$MODEL" "$CTX"
+    [[ -n $RESTART_FILE ]] && P_EVICT=("$RESTART_FILE" "${P_EVICT[@]}")
+    if [[ $P_STATE == evict && $evict_policy != lru ]] && ((${#P_EVICT[@]} > 0)); then
+      die "the GPUs changed while waiting, and $SPEC would now need other models stopped; run the command again"
+    fi
+    sim_evict "${P_EVICT[@]}"; advise "$ENGINE" "$MODEL" place "$CTX" 2 || die "$F_MSG; nothing was changed"
+    prepare_command
   fi
-  replan_locked
 fi
 printf '%s %s\n' "$$" "$SPEC" > "$lock_file.owner" 2>/dev/null || true
 find_interrupted
@@ -11256,7 +11676,7 @@ else
   # recorded at once, so a crash from here on leaves a record (and the port taken)
   rec_write "$run_dir/$id.state" "ENGINE=$ENGINE" "MODEL=$MODEL" "SPEC=$SPEC" "HOST=$HOST" "PORT=$PORT" "PID=$S_PID" \
     "STARTTIME=$(pid_starttime "$S_PID" || true)" "MANAGED=1" "LOG=$S_LOG" "STARTED=$(date +%s)" "CTX=$CTX" "STATE=starting" "RUN=$RUN_ID" "OWNER=$$" \
-    "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
+    "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BY=${_LLMSERVER_SERVICE-}"
   ports_set "$SPEC" "$PORT"
   wait_ready && rc=0 || rc=$?
   case $rc in
@@ -11287,7 +11707,7 @@ fi
 rec_write "$run_dir/$id.state" "ENGINE=$ENGINE" "MODEL=$MODEL" "SPEC=$SPEC" "HOST=$HOST" "PORT=$PORT" "PID=$S_PID" \
   "STARTTIME=$([[ -n $S_PID ]] && pid_starttime "$S_PID" || true)" "MANAGED=$( ((ATTACHED)) && echo 0 || echo 1)" "LOG=$S_LOG" \
   "STARTED=$(date +%s)" "CTX=$CTX" "DRAFT=${D_SPEC:+$D_SPEC x$D_N}" "TUNE=${TUNE_ENV[*]}" "EST=$est" "MEAS=$meas" "RUN=$RUN_ID" "STATE=ready" \
-  "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
+  "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BY=${_LLMSERVER_SERVICE-}"
 ((ATTACHED)) || ports_set "$SPEC" "$PORT"
 trap - INT TERM HUP
 for d in "${STOPPED_SNAP[@]}"; do rm -rf -- "$d"; done   # the start succeeded: nothing to roll back
@@ -11305,6 +11725,7 @@ info "${C_B}ready${C_0}: $MODEL via $ENGINE at $url (model id \"$(model_id "$ENG
 note "running: $SPEC port=$PORT pid=${S_PID:-daemon} gpus=${PLACE_IDX[*]:-none} est=${est:-?} measured=${meas:-?} ctx=$CTX"
 running_scan; info "${#R_FILES[@]} model(s) running; '$PROG ps' lists them, '$PROG capacity' shows the room left"
 [[ -n ${_LLMSERVER_SERVICE-} ]] || gateway_menu_refresh   # a new menu model, or a new check record
+boot_snapshot
 if ((${#SECRET_ENV[@]})); then info "clients need the API key in $key_file; '$PROG env $SPEC' prints ready-made exports"; fi
 if ((foreground)) && [[ -n $S_PID ]]; then
   # stay attached: show the server's output and stop it on Ctrl-C

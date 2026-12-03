@@ -1,6 +1,77 @@
 # llmserver Trust — design for model and skill supply-chain security
 
-Status: **current to 2.7.4.** The table lists every release; the implementation notes below it say what was built and how it differs from the original design (sections 1 to 15, kept as written for 1.7.0).
+Status: **current to 2.8.5.** The next section describes the security model as it stands now. The table lists every release; the implementation notes below it say what was built and how it differs from the original design (sections 1 to 15, kept as written for 1.7.0). The full rule reference is in `document.md` §6.11.
+
+## Current security model (2.8.5)
+
+llmserver is one bash script for one Linux computer, with no Docker, no containers and no sudo. Every artifact it fetches (engines, Python packages, models, skills) is pinned or checked before it is used, and everything that runs untrusted content runs in a bubblewrap sandbox. Since 2.8.5 the safe settings are the defaults: `sandbox on`, `security strict`, `auth key` and YARA rules from `/etc/llmserver/yara`. Weakening one is an explicit `config set`, and `doctor` reports it. The home folder, `~/.llmserver` (mode 700), holds the settings, the API key, the check records and the keys of the add-ons, so keeping it away from model code is a design goal of its own.
+
+### What is protected, and how
+
+| Threat | Controls | Since |
+|---|---|---|
+| A tampered engine or Python package | Engines pinned to a SHA-256 in the script; Python packages installed with `pip sync --require-hashes` from lock files (trust on first use for vLLM, Open WebUI, Open Terminal, SearXNG and garak, then fixed). Newer or chosen versions: GitHub's published release digests, fetched once into `pins.local`; no digest, no download | 1.6, 2.8.1 |
+| A malicious model file (pickle, hidden data, a program) | Hugging Face's five scanners per file; vLLM gets safetensors only (`--load-format safetensors`); pickle-only repos refused; safetensors header must account for the file size; ELF/PE, zip and GGUF magic checks; optional `clamscan`, `modelscan`, `gitleaks`, YARA | 1.7, 1.9, 2.8.4 |
+| Model code that runs at load time (`auto_map`, `trust_remote_code`) | Approval per commit; `.py` files downloaded only after approval; `auto_map` read from the model, tokenizer and processor configs; the code is read **before** the download and refused when it exfiltrates (M-CODE-EXFIL, no override) or asked about when it is risky (M-CODE-RISK); new or little-used sources flagged (M-NEW-SOURCE); remote code runs only in the sandbox (M-NO-SANDBOX) | 1.7, 2.8.4 |
+| A chat template that escapes its sandbox (SSTI) | Templates in configs, `.jinja` files and GGUF metadata checked before and after the download (M-TEMPLATE) | 2.8.4 |
+| A config broken on purpose to hide `auto_map` from loaders and scanners | Refused (M-CONFIG-INVALID) | 2.8.4 |
+| A silent upstream change | Every record is locked to a commit; vLLM is served offline at that commit; `models outdated` shows changes, `models update` runs the gate again | 1.7 |
+| A file changed after the download | Size and modification time at every start, with a rehash on a new time; `trust verify` and `doctor --deep` rehash everything | 1.7, 2.7.2 |
+| Model code or an engine bug reading your secrets | Clean engine environment (allowlist); no token, key, password or `LLMSERVER_*` setting from `llmserver.env` reaches an engine, sandbox or not, and never a Hugging Face token; `HF_TOKEN_PATH=/dev/null`; in the sandbox the home and `~/.llmserver` are empty except the engines and Python, `/proc` shows only the engine's own processes, session sockets are hidden | 2.0, 2.7.2, 2.8.4 |
+| A malicious skill for an AI agent | Marketplace only; per-file SHA-256; text files only; pattern, hidden-character and GitHub-issue checks; optional NVIDIA SkillSpector; a diff and a question on every update; llmserver never runs skill scripts | 1.8, 2.7.4 |
+| Someone on the network, or another account on this computer | Every client needs the API key, also on `127.0.0.1` (`AUTH=key`, the default since 2.8.5; with `AUTH=auto`, only clients on other computers); Ollama, which cannot check a key, is kept off the network; the gateway refuses the network with `AUTH=none`; Open WebUI's first account is made from the terminal before it listens, or it stays on loopback until one exists | 2.6, 2.7.2, 2.7.5, 2.8.5 |
+| Models in the web chat's terminal | Open Terminal in the sandbox with its own workspace, on `127.0.0.1` behind Open WebUI, settings it cannot change | 2.8.0 |
+| A lower security level than the administrator wants | `SECURITY_FLOOR` in a root-owned `/etc/llmserver_env`; the system settings file is used only when nobody else can change it | 1.7, 2.7.2 |
+| A setting weakened by accident | Secure defaults; `setup` keeps the security settings on a rerun; `doctor` lists each setting weaker than its default; YARA rules that others can edit are reported | 2.8.5 |
+
+### The ARTEX campaign (JFrog, November 2026), step by step
+
+JFrog reported repositories built and tested by an autonomous agent (ARTEX). They ran code on load, collected `/proc/1/environ`, the environment and a few files, and committed the data to the attacker's own Hub repository with an embedded write token. That means `huggingface.co` was the only destination.
+
+| What the campaign did | What llmserver 2.8.5 does |
+|---|---|
+| `config.json` maps `AutoConfig`/`AutoModel` to `configuration_evil.py` | M-REMOTE-CODE asks for an approval for the commit, and the code is read first |
+| The payload reads `/proc/1/environ` and commits base64 JSON to `/api/models/<repo>/commit/main` with an `aGZf…` token | M-CODE-EXFIL refuses it before the download; no `--accept-risk` or approval gets past it |
+| A malicious pickle in `pytorch_model.bin` | vLLM never downloads pickle weights; pickle-only repos are refused |
+| A chat template with four Jinja sandbox escapes | M-TEMPLATE refuses it |
+| `toktest*` repos probe tokenizer `auto_map` | `auto_map` in `tokenizer_config.json` counts as remote code |
+| A second model with no weights, only code | M-NO-WEIGHTS and M-CODE-EXFIL |
+| The last commit breaks `config.json`, so loaders and scanners never see `auto_map` | M-CONFIG-INVALID |
+| A new account, a one-member organization, a few downloads | M-NEW-SOURCE refuses it at `strict`, the default (`standard` asks) |
+| If code ran anyway: the token it wanted | Not in the engine's environment, not in the sandbox's file view; remote code does not start without the sandbox |
+
+### Recommended setup for a computer without containers
+
+The settings are the defaults since 2.8.5; what is left is to install the two programs and the rules:
+
+```bash
+sudo apt install bubblewrap yara          # the sandbox (required by the defaults), and the YARA scanner
+sudo mkdir -p /etc/llmserver/yara && sudo cp RULES.yar /etc/llmserver/yara/
+sudo chown -R root:root /etc/llmserver/yara && sudo chmod -R go-w /etc/llmserver/yara
+llmserver doctor                          # sandbox ok, YARA ok, nothing "weaker than the defaults"
+```
+
+| Default | Meaning |
+|---|---|
+| `sandbox on` | No engine, Open WebUI, SearXNG or Open Terminal starts without the sandbox |
+| `security strict` | Every model needs `trust approve` once per commit; unknowns are refused |
+| `auth key` | Every client needs the key, also on `127.0.0.1` |
+| `yara_rules /etc/llmserver/yara` | Root-owned rules run on downloaded code and text; a missing or empty folder is skipped |
+
+An administrator can enforce the level for every user with `LLMSERVER_SECURITY_FLOOR=strict` in a root-owned `/etc/llmserver_env`. Check the script itself against the release's `SHA256SUMS` (`llmserver doctor` prints its SHA-256).
+
+### Limits (stated, not solved)
+
+- **The network is shared with the sandbox,** because each server must listen on the host's port. Model code could still reach `huggingface.co` or another site. It no longer gets a token to write there, and the content checks refuse the known exfiltration code. A network namespace with only inbound port forwarding for remote-code models is the next step, not built.
+- **The content checks are patterns.** They catch the published techniques, not every possible one. Read code before approving it (`trust show MODEL --code`).
+- **Without bubblewrap,** nothing starts at the defaults. With `sandbox off` set on purpose, an engine runs with your user rights and can read all of `~/.llmserver`.
+- **No scan finds a backdoored or poisoned model.** `llmserver eval` probes for prompt injection and secret leaks, as information only.
+- **The engine has its own API key in its environment,** so model code can read that key. It opens only that model.
+- **A person or program with your user rights** can change files and records. llmserver is not a defence against a compromised account.
+- **The Ollama library publishes no scan results** (M-REGISTRY), and **Ollama cannot check an API key,** so `auth key` does not cover an Ollama port on `127.0.0.1`. The gateway in front of it does need the key.
+- **First-install locks** (Python packages) are trust on first use.
+
+## Releases and implementation notes
 
 | Release | Contents |
 |---|---|
@@ -21,8 +92,160 @@ Status: **current to 2.7.4.** The table lists every release; the implementation 
 | 2.7.0 | Hybrid RAG with a pinned reranker; web search through a private, pinned SearXNG |
 | 2.7.1 | `webui_reranker best`: bge-reranker-v2-m3 on llama.cpp through the gateway's `/v1/rerank` |
 | 2.7.2 | Review fixes: sandbox gets its own PID namespace and no session sockets; clean engine environment; trusted system settings file; Open WebUI's first account on loopback; `AUTH=key` everywhere; time+size check with rehash; gateway on demand, limits and `/metrics`; HTTPS for Open WebUI with your certificate; `backup`/`restore`; `models prune` |
-| 2.7.4 | Skills: NVIDIA SkillSpector as an optional scanner (static by default; `skills_review MODEL` runs its LLM review on a local model through the gateway); `skills update` shows a diff and asks |
 | 2.7.3 | `models share on\|off`: other tools use the private model store through `HF_HUB_CACHE` and `OLLAMA_MODELS` in the login files; `uninstall --purge-models` keeps other tools' files in `models/` |
+| 2.7.4 | Skills: NVIDIA SkillSpector as an optional scanner (static by default; `skills_review MODEL` runs its LLM review on a local model through the gateway); `skills update` shows a diff and asks |
+| 2.7.5 | Open WebUI's admin account created from the terminal before it listens (`webui admin`); `model add` takes the only quant of a repository without Q4_K_M |
+| 2.8.0 | Open Terminal in Open WebUI, on by default: pinned and hash-locked, in the sandbox with its own workspace, on `127.0.0.1` behind Open WebUI, for every account; settings that Open WebUI receives travel in the environment, not the command line |
+| 2.8.1 | Version settings for llama.cpp, Ollama, vLLM, Open WebUI and Open Terminal; `upgrade --latest` covers Open WebUI and Open Terminal. Release files from a version setting are checked against GitHub's published digests (fetched once, kept in `pins.local`); Python packages stay hash-locked at the first install |
+| 2.8.2 | `versions --latest`: a read-only view of the newest upstream releases; `upgrade --latest -n` no longer installs the runtime or writes `pins.local` |
+| 2.8.3 | Start at boot what was running before: a user unit with linger (or a system unit file the administrator installs), the boot set kept current at every start and stop, `boot.log`; nothing at boot can answer a security question |
+| 2.8.4 | Defences against malicious Hub repositories (the ARTEX campaign): content checks before the download (M-CODE-EXFIL, M-CODE-RISK, M-TEMPLATE, M-CONFIG-INVALID, M-NEW-SOURCE; `auto_map` in tokenizer and processor configs); GGUF template check after the download; no secrets or `LLMSERVER_*` settings in engine environments; remote code only in the sandbox (M-NO-SANDBOX); `strict` requires the sandbox; YARA rules; scanners get real file names; boot start and stop no longer overlap |
+| 2.8.5 | Secure defaults: `sandbox on`, `security strict`, `auth key`, YARA rules from `/etc/llmserver/yara`; setup shows them and checks the sandbox; a setup rerun keeps the security settings; `doctor` reports weaker settings and YARA rules others can change; a one-time notice for older settings files |
+
+### Implementation notes (2.8.5): secure settings by default
+
+**What changed.** The defaults moved from `sandbox auto`, `security standard`, `auth auto` and no YARA rules to `sandbox on`, `security strict`, `auth key` and `/etc/llmserver/yara`. They are the settings the 2.8.4 notes recommended for a computer without containers; a default is what most installations end up with, so the recommendation became the default.
+
+**YARA default.** `/etc/llmserver/yara` is used only when it holds `.yar` or `.yara` files (`yara_rules()`); a missing or empty folder is skipped without a finding, so a computer without rules is not refused. A path set by hand must exist (`validate_config`), and `off` disables YARA. The folder sits under `/etc` because rules that the account running llmserver can edit are rules that model code, or anyone with that account, can weaken. `doctor` warns when a rule file or the folder is group- or world-writable, or, under `/etc`, not owned by root.
+
+**Setup.** It shows the four settings before the plan. If bubblewrap does not work, it says why (`sandbox_why`, with the install command from `/etc/os-release`: apt, dnf, pacman, zypper) and asks; the default, also with `--yes`, keeps the sandbox, so the installation fails closed: it completes, but nothing starts until the sandbox works. The alternative sets `sandbox off` and `security standard` together, because `strict` without a sandbox starts nothing.
+
+**A bug this exposed.** `write_env_file` wrote only some settings and kept only the non-`LLMSERVER_*` lines of the old file. A rerun of `setup` therefore dropped `SECURITY`, `SANDBOX`, `SCANNERS`, `ALLOW_PICKLE`, `LOCK_MODELS`, `TRUST_SIGNERS`, the skill settings and every path setting (`YARA_RULES`, `ENGINE_SECRETS`, mirrors), which silently reset `security strict` to the old default. The file now has a section for the security settings, and the path settings found in the old file are kept under "Set by you". Setup also starts from the current `auth` instead of `auto`.
+
+**Upgrades.** Files from older setups never named `SANDBOX` or `SECURITY`, so they get the new defaults; `AUTH` was written explicitly and keeps its value. Rather than rewrite the user's file, the first run prints a one-time notice (`state/notice-2.8.5`): what changed, how many records are only "accepted" and now need `trust approve`, whether the sandbox works, and the two commands for the old behaviour. `doctor` keeps reporting any setting weaker than its default, with the command to restore it. The strict refusal message now names `trust show` and `trust approve`.
+
+**Tested** with the real runtime, llama.cpp and Qwen2.5-0.5B-Instruct: a fresh home; a 2.8.4 home (notice once, refusal until approval, start in the sandbox, 401 without the key on loopback and 200 with it); no bubblewrap (start, `doctor` and `setup --yes`); the YARA folder empty, with a rule, world-writable, `off`, and a missing path; a setup rerun keeping `security standard`, `trust_signers` and `yara_rules`.
+
+### Implementation notes (2.8.4): malicious Hub repositories, and the home kept from model code
+
+The trigger was JFrog's report of 24 November 2026 on an ARTEX-driven campaign (summary and mapping in the section at the top). The computers this release protects run without containers, so `~/.llmserver` itself is treated as something to defend.
+
+- **Content checks before the download:** in `select()`, on files fetched at the checked commit (`/resolve/<commit>/…`), or read from the snapshot when offline. The download is then hash-checked against the same commit's tree, so the checked text is the downloaded text.
+  - **Configs:** `config.json`, `tokenizer_config.json`, `processor_config.json`, `preprocessor_config.json`, `generation_config.json`, `chat_template.json` and `video_preprocessor_config.json`, anywhere in the repository. Each is parsed as JSON, checked for embedded tokens, and its `chat_template`s are checked. `auto_map` is taken from the top-level ones only (the ones a loader reads).
+  - **Templates:** every `.jinja`/`.jinja2` file; for GGUF, the template the Hub reports (`gguf.chat_template`) before the download, and the template in the file after it.
+  - **Code:** each top-level `.py` file whenever remote code is involved (an `auto_map` or the engine flag), up to 2 MB each and 20 MB in total.
+  - Each finding names the file and the line.
+- **New rules:**
+
+  | ID | standard | strict | Override |
+  |---|---|---|---|
+  | M-CODE-EXFIL: Hub writes (`/api/{models,datasets,spaces}/…/{commit,upload,preupload}`, `create_commit`, `upload_file`, `upload_folder`, `create_repo`, …); `/proc/*/environ`; `kubernetes.io/serviceaccount`, `/var/run/secrets/`; credential paths (`huggingface/token`, `.ssh/`, `id_rsa`, `.aws/credentials`, `.netrc`, `.git-credentials`, `.docker/config.json`, `.llmserver`, `.config/gcloud`); `hf_` + 30 or more characters, or a quoted `aGZf…` literal, in code, configs or templates | block | block | **no** |
+  | M-CODE-RISK: commands (`subprocess`, `os.system`, `os.popen`, `os.exec*`, `os.spawn*`, `pty.spawn`); `exec`/`eval`/`compile` (not methods); `pickle`/`dill`/`cloudpickle`/`marshal` loads; base64/zlib/bz2/lzma/codecs decoding; sockets, `urllib.request`, `requests`, `httpx`, `aiohttp`, `ftplib`, `smtplib`, `paramiko`, websockets; `ctypes`/`cffi`; `__import__` or `importlib.import_module` with a computed name; a dump of the whole environment; `hf_hub_download`/`snapshot_download` calls; a blob of 400+ base64 characters; `torch.load` without `weights_only=True`; code too large to check | ask | block | `--accept-risk` |
+  | M-TEMPLATE: `__…__`, the `attr` filter, escaped underscores (`\x5f`, `_`, `\137`), `popen`/`os.system`/`subprocess`, `{% import/include/extends/from %}`; or GGUF metadata that cannot be read | block | block | `--accept-risk` |
+  | M-CONFIG-INVALID: not valid JSON, not a JSON object, unreadable, or over 20 MB | block | block | **no** |
+  | M-NEW-SOURCE (remote code only): repository under 30 days old or under 1,000 downloads in 30 days (Hub `createdAt`, `downloads`); user account under 90 days old (`/api/users/NAME/overview`); organization not verified, with one member and under 10 followers (`/api/organizations/NAME/overview`). A lookup that fails adds nothing | ask | block | `--accept-risk` |
+
+  Files that a gated repository does not show (HTTP 401/403) become M-ACCESS, not M-CONFIG-INVALID.
+- **Refusal message:** when a non-overridable finding blocks, the message says "… cannot be accepted. Do not use this model" instead of listing `--accept-risk` flags that cannot help (`TR_HARD`). This was already wrong for M-NO-WEIGHTS before.
+- **GGUF metadata reader:** `gguf_templates` reads v2/v3 headers and returns every `tokenizer.chat_template*` string. It skips arrays by size (string arrays one length at a time) and caps strings at 64 MB. A 151k-token vocabulary takes 0.6 s.
+- **Engine environment:** `engine_secrets` runs for every engine, sandbox or not.
+  - It unsets `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HUGGINGFACEHUB_API_TOKEN`, `HF_API_TOKEN`, `HF_HUB_TOKEN` and `HF_TOKEN_PATH`.
+  - It unsets every `LLMSERVER_*` setting from `llmserver.env`.
+  - It unsets every name in `llmserver.env` that matches `SECRET_NAME_RE` (`(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?)(_|$)|API_?KEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY`), unless `LLMSERVER_ENGINE_SECRETS` lists it. `HF_*`/`HUGGING*` names are never let through.
+  - It sets `HF_TOKEN_PATH=/dev/null` and `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`.
+  - The engine's own API key is exported afterwards (`SECRET_ENV`).
+  - 2.8.3 already removed the two common Hugging Face token names, but only inside the sandbox.
+- **M-NO-SANDBOX:** `remote_code_needs_sandbox` runs after `sandbox_plan`. For vLLM with an approved record (`T_RCOK`) or `--trust-remote-code` in the flags, and no bubblewrap sandbox: `strict` refuses (exit 3); `standard` refuses unless `--accept-risk M-NO-SANDBOX` is on that command line, so starts from the gateway, `autostart` and boot are refused. `doctor` warns when approved remote-code records exist and the sandbox is off or broken.
+- **`strict` needs the sandbox for every engine:** with `SANDBOX=auto` and no working bubblewrap, `sandbox_plan` stops (it used to warn). A malformed GGUF that exploits a parser bug would otherwise reach `~/.llmserver`. `SANDBOX=off` stays an explicit choice.
+- **Scanners:**
+  - **Real file names:** `cmd_post` passed the scanners `realpath()`s, which in the Hub cache are blobs without names. So `modelscan` and `gitleaks` never recognised a pickle or code file for Hub models; `clamscan` was not affected. `local_scans` now takes a name map.
+  - **YARA:** `LLMSERVER_YARA_RULES` (a file, or a folder of `.yar`/`.yara`) runs `yara -w` on every downloaded file except safetensors and GGUF weights, for models (M-LOCAL-SCAN) and skills (S-LOCAL-SCAN). A path without rules is a finding; a missing `yara` is `not-run`, and `doctor` says so. `config set` refuses a relative or missing path.
+- **Boot:** `boot start` and `boot stop` are mutually exclusive on `state/boot.lock` (fd 6, closed in every child, so models and the gateway do not hold it). A stop during a boot sets `state/boot-stop`; the start finishes its current item, logs `[ STOPPED]` and stops. The stop waits up to 900 s for it, then stops everything. Before, a manual stop during a start could leave models running afterwards.
+- **Tests:**
+  - **Campaign-shaped repositories** in an offline cache, through the real CLI:
+    - The first model (payload with `/proc/1/environ`, a base64 `hf_` token and a Hub commit, plus an SSTI template) was refused with M-CODE-EXFIL and M-TEMPLATE.
+    - The weightless second model: M-CODE-EXFIL and M-NO-WEIGHTS.
+    - The broken-config commit: M-CONFIG-INVALID.
+    - Tokenizer `auto_map`: M-REMOTE-CODE and M-CODE-RISK.
+    - A clean control passed.
+    - `--accept-risk` for every ID, and `trust approve --remote-code`, did not pass M-CODE-EXFIL, and no record was written.
+  - **False alarms, real Hub:**
+    - The code of 11 custom-code repositories (DeepSeek-V3, Qwen-7B-Chat, ChatGLM3, Phi-3.5-MoE, InternLM2.5, Kimi-K2, Nemotron-Super, InternVL2, Florence-2, Baichuan2, Jina v3) gave no M-CODE-EXFIL.
+    - M-CODE-RISK came only from real behaviour: ChatGLM3's `ctypes` with an encoded kernel; Qwen's `subprocess` kernel build; Baichuan2's `torch.load`; Florence-2's `requests`; Nemotron's `importlib`.
+    - Templates of 16 chat models and 9 GGUF repositories were clean.
+  - **M-NEW-SOURCE, real API:** the campaign's organization is flagged; established publishers are not.
+  - **YARA:** a JFrog-style rule matched the payload by its real name.
+  - **Real llama.cpp with Qwen2.5-0.5B GGUF:**
+    - With `HF_TOKEN`, a password and an opted-in key in `llmserver.env`, `/proc/PID/environ` of the engine held only the opted-in key, with and without the sandbox.
+    - In the sandbox, `/proc/PID/root` showed only `engines/` and `python/` of `~/.llmserver`; `llmserver.env`, the records and the Hub token file were hidden. Without it, all were visible.
+    - A fresh download with YARA on was accepted, and the model answered.
+  - **M-NO-SANDBOX and the strict refusal:** function-level tests.
+  - **Boot:** a real start/stop race.
+  - **Regression:** the 2.8.3 boot cycle and 2.8.2 `versions --latest`; 2.8.3 records still start.
+  - **Lint:** `bash -n`; shellcheck and pyflakes unchanged (three and two existing notes).
+- **Not done:** blocking outbound network for engines (needs a network namespace with port forwarding, e.g. pasta; to be tested for remote-code models first). A real vLLM start with remote code was not tested (no GPU).
+
+### Implementation notes (2.8.3): start at boot what was running before
+
+- **No new trust path:** at boot each model goes through the normal start: the check record, the VRAM guard and the sandbox. There is no terminal, so `EVICT=ask` refuses to stop other models, security warnings end with exit 4, and nothing is approved or accepted. llmserver still uses no sudo: the system unit is a file llmserver writes in its home for the administrator to install.
+- **System unit:** it runs as the user (`User=`), so the engines get the same rights and sandbox as from a shell. `/run/user/UID` may be missing in a system service; the sandbox handles that.
+- **Concurrency:** the boot set is written to a temporary file and renamed. `_LLMSERVER_BOOT=1` (set by `boot start` and `boot stop`) stops all writes while the unit works. `state/uninstalling` makes `boot stop` do nothing. (A manual `boot stop` during a `boot start` could still overlap; fixed in 2.8.4.)
+- **Tests:** the real runtime, a real llama.cpp b11798 (CPU) and a real Qwen2.5-0.5B-Instruct Q4_K_M:
+  - The boot set followed a model start, a stop, a gateway start and a gateway stop. A model started with `_LLMSERVER_SERVICE=gateway` was left out.
+  - Simulated power cut: `kill -9` of the model and the gateway. Then `boot start` with no terminal (`setsid`, stdin from `/dev/null`): the model and the gateway started in 6 s and the model answered a chat. A model that does not exist was logged as `[ FAILED ] ... exit 3: ... [M-NOT-FOUND]`. The boot set was unchanged afterwards.
+  - `boot stop` stopped everything and kept the set; with `state/uninstalling` it did nothing. `boot status` and `doctor` reported the failure.
+  - `autostart on|off boot` with stand-in `systemctl` and `loginctl`: linger refused (warning with the command) and allowed; refusal of the second unit type; `--system-unit` on the wrong command. Both generated units pass `systemd-analyze verify`.
+  - `bash -n`; shellcheck unchanged (three existing notes).
+- **Not tested:** a real reboot under systemd (the test machine has no systemd user manager), and GPUs.
+
+### Implementation notes (2.8.2): newest releases, read-only
+
+- **One query for both commands:** `latest_of COMPONENT` asks upstream and returns the newest tag, the lines that `pins.local` would record, and why that release cannot be used. `upgrade --latest` and `versions --latest` both use it, so they cannot disagree. The verification rules are unchanged: GitHub's published asset digests for the Linux files, PyPI's `info.version` (no pre-releases), and the ROCm wheel index for vLLM on AMD.
+- **Dry run:** with `-n`, the new pins go only into memory (`PINS_HELD=1` makes `pins_load` keep them), so the install plan shows them. Nothing is written, and the runtime is not installed (the command asks for it instead). `skills_refresh` is skipped for `-n`.
+- **Installed versions:** `installed_version` reads uv's own `--version`, the component metadata of the engines, and the folders in `tools/`. An engine from `PATH` (`*_SOURCE` not `managed`) is reported as `system`, and llmserver never suggests upgrading it.
+- **Version comparison:** `sort -V` after the `b`/`v` tag prefixes are removed.
+- **Tests:** the real runtime and the real PyPI (vLLM 0.34.0, Open WebUI 0.13.4 and Open Terminal 0.17.20 found; GitHub rows `?` with the reason, because the GitHub API was blocked on the test network). A simulated GitHub covered a newer llama.cpp, an Ollama release without digests, an engine from `PATH`, a version setting ahead of the installed Open WebUI, and a computer without a GPU for vLLM. `upgrade webui --latest -n` through the real CLI and PyPI showed `Open WebUI 0.13.4` in the plan and left `pins.local` absent. A run without `-n` still wrote `pins.local`. Also tested: the refusals (`--latest` on another command, `--latest --sbom`, no runtime). `bash -n`; shellcheck unchanged (three existing notes).
+- **Not tested:** the real GitHub API.
+
+### Implementation notes (2.8.1): version settings
+
+- **Precedence:** `pin NAME` returns `LLMSERVER_*_VERSION`, then `pins.local`, then the built-in `PIN`. `pin_from NAME` tells which. Every install path (`install`, `upgrade`, `webui start`, bundles, the SBOM) already went through `pin`, so all of them follow the setting.
+- **Validation:** `validate_config` checks the format (llama.cpp `b?N`; Ollama `v?X.Y.Z[-rcN]`; PyPI `X.Y[.Z[.W]]` with an optional `aN`/`bN`/`rcN`/`.postN`/`.devN`). `config set` refuses a bad value before writing it. The values are safe in URLs and file names. llama.cpp and Ollama values are normalized to their tag prefixes.
+- **Release files (llama.cpp, Ollama):** `pins_resolve` runs before `install_llama` and `install_ollama`, only when a version setting is set and a needed file has no known hash. It asks `GET /repos/OWNER/REPO/releases/tags/TAG` (the same helper as `--latest`, now `gh_release`), records the digests of the Linux files as `sha:FILE` (llama.cpp file names contain the version) or `sha:FILE@TAG` (Ollama), and then needs a digest for every file that this machine downloads. Otherwise it stops: no digest, no download (as `fetch_verified` already enforces). The trust is the same as `--latest`: GitHub's published asset digests, trust on first use, then fixed in `pins.local`.
+- **vLLM on ROCm:** the ROCm wheel tag depends on the vLLM version. It is kept as `vllm_rocm@VER` (from the wheel index, or the built-in tag for the pinned version), so a newer `vllm_rocm` from `--latest` cannot mix with a different version from a setting.
+- **Python packages (vLLM, Open WebUI, Open Terminal):** unchanged: `uv pip compile --generate-hashes` at the first install of a version, in a lock file named after the version, then `pip sync --require-hashes`.
+- **`--latest`:** now also asks PyPI for `open-webui` and `open-terminal` (`info.version`, the latest non-prerelease), and warns when that is not the tested version. A component with a version setting is skipped with a message, so `--latest` never writes a pin that the setting would then hide. `pins.local` is written by one function (`pins_save`) for both paths.
+- **Open WebUI:** before it installs a version that is not the built-in pin, llmserver warns that the database upgrade cannot be undone and points to `backup`. The previous version's folder is removed after the install when Open WebUI is stopped, as before (`tool_prune`).
+- **Bundles:** `export` writes the versions that come from settings into the bundle's `pins.local`, so `install --from` on a computer without the settings installs the same versions. The digests are already in `pins.local`.
+- **Not covered:** uv (its release files are not named by version, so a version setting would need version-keyed digests) and SearXNG (a commit with a tree hash). Both stay at the pin or `--latest`.
+- **Tests:** `bash -n`; shellcheck unchanged from 2.8.0 (three existing notes, none at warning level). `config set` / `get` / `list` / `unset` for each setting, with refusals of bad values (`latest`, wrong formats). `install --dry-run` lists the versions from the settings, and the pinned version after `unset`. `pins_resolve` against a stand-in GitHub API response: digests recorded for the CUDA build and its `cudart` file only (macOS files skipped), the Ollama digest stored by version, no second request when the digests are known, refusal of a release without digests, refusal of a release that does not exist. `upgrade webui --latest` and `upgrade terminal --latest` against the real PyPI (Open WebUI 0.13.4, Open Terminal 0.17.20), and the skip when `webui_version` is set. `uv pip compile open-webui==0.13.4 --python-version 3.12 --torch-backend cpu --generate-hashes` resolves (242 packages, torch 2.15.0+cpu). **Not tested:** a real download from GitHub (the GitHub API was not reachable from the test machine), and a real Open WebUI 0.13.x start with llmserver's settings and Open Terminal.
+
+### Implementation notes (2.8.0): a terminal for the models
+
+- **What:** Open Terminal 0.17.20 (open-webui/open-terminal, MIT), a FastAPI server that runs commands, edits files and serves a terminal and a file browser. Open WebUI 0.12.3 already supports it (`terminal_server.connections`; it proxies every request server-side at `/api/v1/terminals/{id}/…`, including the PTY websocket), so the Open WebUI pin stays.
+- **Install:** like Open WebUI: `uv pip compile --generate-hashes` at the first install (trust on first use, then fixed), `pip sync --require-hashes`, Python 3.12.15, relocatable venv in `tools/open-terminal/<ver>` (80 MB, 48 packages). In the SBOM through its lock file. Installed with Open WebUI unless `webui_terminal off`; `install terminal` and `upgrade terminal` also work.
+- **Run:** `python -I -m open_terminal run --isolated --host 127.0.0.1 --port 8889 --cwd WS`.
+  - `-I`: no user site or current folder on its own `sys.path`.
+  - `--isolated`: no `config.toml`, so a command in the terminal cannot change the host, the key or the features for the next start.
+  - The key is read from `OPEN_TERMINAL_API_KEY_FILE` (`config/terminal-key`, 600, bound read-only), so it is not on a command line.
+  - `PATH` has the system and `WS/.local/bin`, never Open Terminal's venv (a model's `pip install` goes to the workspace).
+  - CORS is limited to Open WebUI's own addresses (browsers never call it; Open WebUI does).
+  - Desktop off (it needs system desktop packages); multi-user off (it needs root to create accounts).
+- **Sandbox (`webui_terminal on`, default):** `sandbox_base --dev /dev` (with `--unshare-pid`, `/run/user/UID` hidden), the venv and Python read-only, the key file read-only, and the workspace `webui/terminal/home` read-write as `HOME`. Everything else in the home and in llmserver's home is a tmpfs. The network is shared: Open WebUI must reach the port, and the commands need it. When bwrap does not work or `SANDBOX=off`, the terminal is not started and its connection is removed; running it without the sandbox needs the explicit value `host`. Stopping the service ends the sandbox's PID namespace, so background processes that a model started stop too.
+- **Every account:** llmserver's connection (id `llmserver`) has `access_grants: [{principal_type: user, principal_id: "*", permission: read}]`. Open WebUI's own rule is admin-only when the list is empty. One shared workspace: Open Terminal's per-user mode needs root inside a container, which llmserver does not use.
+- **Settings in Open WebUI:** `terminal_server.connections` goes through the same "write only when llmserver's value changed" rule as the RAG settings, and only the entry with id `llmserver` is llmserver's: connections the admin adds, and the admin's edits to llmserver's entry, stay until a `webui_terminal` setting changes. `off` removes only llmserver's entry. The first start gets `TERMINAL_SERVER_CONNECTIONS` in the environment.
+- **Fix on the way:** `webui_apply` passed the wanted values (the gateway key, now also the terminal key) to Python as a command-line argument, which other users can read in `/proc/PID/cmdline`. It now passes them in the environment (`LLMSERVER_WANT`).
+- **Limits (stated):** a model in the terminal can use the network, abstract sockets and the services on `127.0.0.1` (the gateway and models without a key under `AUTH=auto`); every account shares the workspace; the workspace is not in backups; a model can read the terminal key, which gives access only to the terminal itself.
+- **Tests:** the real Open WebUI 0.12.3 and Open Terminal 0.17.20 with a real bubblewrap:
+  - install, and the connection for an admin and a normal user (both list it);
+  - commands through Open WebUI's proxy as the normal user;
+  - the sandbox: no home, no Open WebUI data, read-only system, own PID namespace, workspace kept across restarts;
+  - an admin edit plus an admin-added connection kept across a restart; `off` removes only llmserver's entry and the service;
+  - refusal with `SANDBOX=off`; `host` (sees the home);
+  - `webui stop`, `ps`, `status`, `versions --json`, the SBOM, `install terminal -n`.
+
+  A real Qwen3-0.6B on llama.cpp received the terminal tools from Open WebUI (an 8,838-token request) but did not call one, so a model-initiated command was not observed. `bash -n`; shellcheck unchanged from 2.7.5 (three existing notes).
+- **Not done:** Tether (the desktop app that connects a computer to Open WebUI) was left out on request; it needs Open WebUI 0.13.x. Per-user workspaces (Open Terminal's Terminals orchestrator needs an enterprise license and containers).
+
+### Implementation notes (2.7.5): the first Open WebUI account from the terminal
+
+Written for 2.8.4 from the 2.7.5 changes; 2.7.5 shipped without notes here.
+
+- **The gap that remained after 2.7.2:** Open WebUI makes the first account that signs up the admin. 2.7.2 kept it on `127.0.0.1` until an account existed, but then the admin had to use a browser on the server (or `ssh -L`) and restart.
+- **Now:** when the user table is empty and there is a terminal, `webui start` asks for the admin's email, name and password (twice; at least 8 characters, read with `read -s`). It creates the account with Open WebUI's own `create_admin_user` in its own venv and sandbox, before Open WebUI listens, and then sets `ui.enable_signup` to false (as Open WebUI does for an admin from its environment). Open WebUI then opens on its normal address (`0.0.0.0:3000` by default) right away.
+- **The password** goes to Python through a pipe on stdin, never as an argument (`/proc/PID/cmdline`) or in the environment. llmserver clears its variables afterwards. Only the email goes to `webui.log`.
+- **Without a terminal, or skipped** (Enter on the email): the 2.7.2 behaviour stays. Open WebUI listens on loopback until an account exists. `llmserver webui admin` creates the account later. An agent cannot answer the question; the generated `llmserver` skill tells it to ask the person.
+- **Also in 2.7.5 (not security):** `model add` uses the only quant of a GGUF repository without Q4_K_M, and the error names the exact model to use.
 
 ### Implementation notes (2.7.4): skill security in layers
 
@@ -507,7 +730,7 @@ The fake Hub (`fakehub.py`) gains per-file `security`, commits, `auto_map` and s
 | **1.9.0** | `export`/`import`/`install --from`, signatures, `versions --sbom`, optional scanners |
 | **2.0.0** | Sandbox, `eval` (garak) |
 | **2.1.0** | One folder (`~/.llmserver`), migration, movable home, sandbox hides the home |
-| **2.1.1 to 2.7.2** | See the table at the top of this document |
+| **2.1.1 to 2.8.5** | See the table at the top of this document |
 
 Each release updates `document.md` (ASD-STE100):
 - a new chapter "Trust: security of models and skills";
