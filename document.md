@@ -754,13 +754,13 @@ ollama:NAME:TAG              OLLAMA_NUM_PARALLEL=2
 
 4. Open the ports in the firewall.
 
-5. To make a new key (for example, if the key was disclosed), type `llmserver key new`. Then start the models again with `--restart`, and give the new key to the clients. llmserver shows the models that still use the old key.
+5. To make a new client key (for example, if the key was disclosed), type `llmserver key new`, and give the new key to the clients. The gateway uses it at once. Since 2.8.7 each model also has its own engine key, made fresh at each start, so the models need no restart. llmserver shows the models started by an older version that still use the old key.
 
-> **CAUTION:** Ollama cannot check an API key. llmserver refuses to put Ollama on the network. To permit it, type `llmserver config set allow_insecure 1`. Use this only on a trusted network.
+> **NOTE:** Ollama cannot check an API key itself. Since 2.8.7, llmserver runs each Ollama server behind its own front, which checks the model's engine key and refuses model management (`pull`, `push`, `create`, `copy`, `delete`, blobs). So an Ollama model on the network needs a key like any other model. An attached Ollama daemon (`ollama_attach`) is not behind a front.
 
 > **CAUTION:** The API key does not encrypt the traffic. On a network that is not trusted, use a TLS proxy.
 
-> **CAUTION:** With `LLMSERVER_AUTH=key` (the default), each client needs the key, also on this computer. With `LLMSERVER_AUTH=auto`, a model on `127.0.0.1` does not need the key, and other users who can log in to this computer can then use your models. `llmserver doctor` tells you when other accounts can log in. Ollama cannot check a key: on a shared computer, use llama.cpp or vLLM.
+> **CAUTION:** With `LLMSERVER_AUTH=key` (the default), each client needs the key, also on this computer. With `LLMSERVER_AUTH=auto`, a model on `127.0.0.1` does not need the key, and other users who can log in to this computer can then use your models. `llmserver doctor` tells you when other accounts can log in. Since 2.8.7 this covers Ollama too, through its front.
 
 ### 3.17 Operate llmserver in a container
 
@@ -2217,7 +2217,7 @@ llmserver starts each engine in a sandbox with bubblewrap (`bwrap`). With the de
 
 - The system is read-only.
 - The home folder is empty. The engine cannot read SSH keys, cloud credentials, tokens or your files.
-- The model files are read-only. The Ollama store is writable.
+- The model files are read-only, the Ollama store too (since 2.8.7).
 - From the llmserver home, the engine sees only the engines and Python, read-only. It cannot see the settings, the API key, the logs or the records.
 - The engine sees only its own processes. It cannot read the files or the environment of your other programs through `/proc`.
 - The folder of your session sockets (`/run/user/UID`: D-Bus, systemd, the SSH agent, the keyring) is empty.
@@ -2319,8 +2319,8 @@ The checks do not find all problems:
 - A skill can be harmful in plain words that no pattern finds.
 - A person with your user rights can change the files and the records.
 - Without bubblewrap, an engine runs with all your user rights. With bubblewrap, it can still use the network.
-- The engine gets its API key in its environment, so code in a model can read that key.
-- A model in the terminal runs commands. In the sandbox, it can use the network and the services on `127.0.0.1` (the gateway, the models, Open WebUI). With `LLMSERVER_AUTH=auto`, it can use the models on `127.0.0.1` without a key. `LLMSERVER_AUTH=key` (the default) prevents this, but not for Ollama, which cannot check a key.
+- The engine gets its own engine key in its environment, so code in a model can read that key. The key opens only that model's own port: it is not the client key, so it does not open the gateway or the other models.
+- A model in the terminal runs commands. In the sandbox, it can use the network and the services on `127.0.0.1` (the gateway, the models, Open WebUI). With `LLMSERVER_AUTH=auto`, it can use the models on `127.0.0.1` without a key. `LLMSERVER_AUTH=key` (the default) prevents this, for Ollama too (through its front, since 2.8.7).
 - With `webui_terminal host`, a model has all your user rights.
 - A version that you set with a version setting was not tested with this llmserver.
 - The content checks (see [4.20](#420-what-the-content-checks-look-for)) find known methods. Code can hide what it does in ways that no pattern finds. Read the code before you approve it (`llmserver trust show MODEL --code`).

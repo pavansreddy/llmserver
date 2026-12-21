@@ -40,7 +40,7 @@
 
 set -euo pipefail
 
-readonly PROG=llmserver VERSION=2.8.6
+readonly PROG=llmserver VERSION=2.8.7
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
   echo "$PROG: bash 4.4 or newer is required (this is $BASH_VERSION)" >&2; exit 1
 fi
@@ -329,7 +329,8 @@ Usage:
                               for every running model; Open WebUI uses it, other clients may too.
                               With 'config set gateway_autoload on' it also starts a checked menu
                               model when a request names it (gateway_idle_stop MINUTES stops it)
-  $PROG env [MODEL]           print OPENAI_BASE_URL / OPENAI_API_KEY exports for a model
+  $PROG env [MODEL|gateway]   print OPENAI_BASE_URL / OPENAI_API_KEY exports: 'gateway' gives the one
+                              client key for every model; a model gives its own port and engine key
   $PROG logs [MODEL]          follow a model's server output
   $PROG log [-f] [--errors] [--lines N]
                               show llmserver's own activity log (install.log)
@@ -2397,21 +2398,205 @@ ollama_preload() {  # addr model -> load it with the configured context and keep
   [[ $ka =~ ^-?[0-9]+$ ]] || ka="\"$ka\""
   body="{\"model\":\"$2\",\"keep_alive\":$ka"
   if [[ $CTX != auto ]]; then body+=",\"options\":{\"num_ctx\":$CTX}"; fi
-  lcurl -o /dev/null --max-time "${CFG[READY_TIMEOUT]}" -H 'Content-Type: application/json' \
+  kcurl "${1##*:}" -o /dev/null --max-time "${CFG[READY_TIMEOUT]}" -H 'Content-Type: application/json' \
     -d "$body}" "http://$1/api/generate"
 }
 ollama_unload_all() {  # addr [keep-model] -> unload everything else the daemon has loaded
   local ps name
-  ps=$(lcurl --max-time 5 "http://$1/api/ps" 2>/dev/null) || return 0
+  ps=$(kcurl "${1##*:}" --max-time 5 "http://$1/api/ps" 2>/dev/null) || return 0
   ps=${ps//\": /\":}
   while IFS= read -r name; do
     name=${name#\"name\":\"}; name=${name%\"}
     if [[ -n $name && $name != "${2-}" ]]; then
       info "unloading $name from the Ollama daemon at $1"
-      lcurl -o /dev/null --max-time 30 -H 'Content-Type: application/json' \
+      kcurl "${1##*:}" -o /dev/null --max-time 30 -H 'Content-Type: application/json' \
         -d "{\"model\":\"$name\",\"keep_alive\":0}" "http://$1/api/generate" 2>/dev/null || true
     fi
   done < <(grep -o '"name":"[^"]*"' <<<"$ps" || true)
+}
+
+# Ollama has no API keys and lets any client pull, create, copy and delete models. So llmserver never
+# exposes 'ollama serve' itself: a small front (ollama_front_py, outside the sandbox) listens on the
+# model's port, checks the engine key and passes on only inference routes for that one model. In the
+# sandbox the daemon runs in its own network namespace, reachable only through a Unix socket in a
+# private folder (ollama_shim_py), so no other program on this computer can connect to it.
+ollama_front_py() {
+  cat <<'OLFRONTPY'
+"""llmserver's front for one 'ollama serve': Ollama has no API keys, so this checks the engine key and
+passes on only the inference routes. Model management (pull, push, create, copy, delete, blobs) is
+refused: llmserver does that itself, after the security checks, through its own temporary server.
+The daemon behind it listens on a Unix socket in a private network namespace (in the sandbox), so
+this is the only way in. Standard library only."""
+import hmac, http.client, json, os, signal, socket, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+E = os.environ
+LISTEN, UPSTREAM, KEYFILE, MODEL = E['OLF_LISTEN'], E['OLF_UPSTREAM'], E.get('OLF_KEYFILE', ''), E.get('OLF_MODEL', '')
+OPEN = {('GET', '/'), ('HEAD', '/'), ('GET', '/api/version')}   # health checks: no key, no data
+ALLOWED = {('GET', '/api/tags'), ('GET', '/api/ps'), ('GET', '/v1/models'),
+           ('POST', '/api/chat'), ('POST', '/api/generate'), ('POST', '/api/embed'), ('POST', '/api/embeddings'),
+           ('POST', '/api/show'), ('POST', '/v1/chat/completions'), ('POST', '/v1/completions'),
+           ('POST', '/v1/embeddings'), ('POST', '/v1/responses')}
+MAX_BODY = 64 << 20
+
+def key():
+    if not KEYFILE: return ''
+    try: return open(KEYFILE).read().strip()
+    except OSError: return '\0'   # the file is gone: refuse everything rather than open up
+
+def canon(m):   # Ollama's names: 'qwen3' is 'qwen3:latest'
+    m = (m or '').strip()
+    return m if ':' in m.rsplit('/', 1)[-1] else m + ':latest'
+
+class Pairs(list): pass   # a JSON object as its (name, value) pairs, so repeated names stay visible
+
+def model_names(body, path):
+    """The models a request names. Ollama reads JSON names in any letter case and keeps the last one, so
+    'Model' or a second 'model' would reach it unchecked: anything but one plain name is refused."""
+    top = json.loads(body or b'{}', object_pairs_hook=Pairs)
+    if not isinstance(top, Pairs): raise ValueError('not an object')
+    fields = ('model', 'name') if path == '/api/show' else ('model',)   # show also takes the old 'name'
+    found = [(k, v) for k, v in top if k.casefold() in fields]
+    if len({k for k, _ in found}) != len(found) or any(k not in fields or not isinstance(v, str) for k, v in found):
+        raise ValueError('ambiguous model')
+    return [v for _, v in found if v]
+
+class UnixConn(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__('localhost', timeout=timeout); self.path_ = path
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(self.timeout); s.connect(self.path_); self.sock = s
+
+def upstream(timeout=900):
+    kind, _, addr = UPSTREAM.partition(':')
+    if kind == 'unix': return UnixConn(addr, timeout)
+    host, _, port = addr.rpartition(':')
+    return http.client.HTTPConnection(host, int(port), timeout=timeout)
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    server_version = 'llmserver-ollama-front'
+    timeout = 60
+    def log_message(self, fmt, *a): pass
+    def reply(self, code, msg, kind='invalid_request_error'):
+        b = json.dumps({'error': {'message': msg, 'type': kind}}).encode()
+        self.send_response(code); self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(b))); self.send_header('Connection', 'close'); self.end_headers()
+        self.close_connection = True   # a refused request's body is never read, so the connection cannot be reused
+        if self.command != 'HEAD': self.wfile.write(b)
+    def handle_any(self):
+        path = self.path.split('?')[0]; route = (self.command, path)
+        if route not in OPEN:
+            if route not in ALLOWED and not (self.command == 'GET' and path.startswith('/v1/models/')):
+                sys.stderr.write('%s llmserver front: refused %s %s\n' % (time.strftime('%Y-%m-%dT%H:%M:%S'), self.command, path)); sys.stderr.flush()
+                return self.reply(403, '%s %s is not allowed: this Ollama server only answers inference requests. Models are pulled and removed with llmserver, after its checks' % (self.command, path), 'permission_error')
+            k = key()
+            if k:
+                got = self.headers.get('Authorization', '')
+                if not hmac.compare_digest(got.encode(), ('Bearer ' + k).encode()):
+                    return self.reply(401, 'a valid API key is required (llmserver env shows it)', 'authentication_error')
+        body = None
+        if self.command == 'POST':
+            if 'chunked' in self.headers.get('Transfer-Encoding', '').lower(): return self.reply(411, 'send a Content-Length')
+            try: n = int(self.headers.get('Content-Length') or 0)
+            except ValueError: return self.reply(400, 'the Content-Length is not a number')
+            if n < 0 or n > MAX_BODY: return self.reply(413, 'the request is too large')
+            body = self.rfile.read(n)
+            if MODEL:   # one checked model per server: no other model from the store
+                try: names = model_names(body, path)
+                except (ValueError, RecursionError): return self.reply(400, 'the request body is not a JSON object with one plain "model" field')
+                if any(canon(n) != canon(MODEL) for n in names):
+                    return self.reply(404, "this server serves only '%s'" % MODEL)
+        h = {'Content-Type': self.headers.get('Content-Type', 'application/json'), 'Accept': self.headers.get('Accept', '*/*')}
+        try:
+            c = upstream(); c.request(self.command, self.path, body=body, headers=h); r = c.getresponse()
+        except OSError as e:
+            return self.reply(502, 'Ollama does not answer yet (%s)' % e, 'server_error')
+        self.send_response(r.status)
+        for name in ('Content-Type', 'Content-Length'):
+            v = r.getheader(name)
+            if v: self.send_header(name, v)
+        self.send_header('Connection', 'close'); self.end_headers(); self.close_connection = True
+        try:
+            while self.command != 'HEAD':
+                chunk = r.read1(65536)
+                if not chunk: break
+                self.wfile.write(chunk); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, socket.timeout): pass
+        finally: c.close()
+    do_GET = do_POST = do_HEAD = do_DELETE = do_PUT = do_PATCH = handle_any
+
+class S(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    def handle_error(self, request, client_address): pass   # a client that went away is not news
+
+def main():
+    argv = sys.argv[sys.argv.index('--') + 1:]
+    host, _, port = LISTEN.rpartition(':'); host = host.strip('[]')
+    S.address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    srv = S((host, int(port)), H)   # bind first: a port in use fails the start at once
+    env = {k: v for k, v in E.items() if not k.startswith('OLF_')}
+    child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL)
+    def stop(sig, frame):
+        try: child.send_signal(sig)
+        except OSError: pass
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(s, stop)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    sys.stderr.write('llmserver front for Ollama on %s (%s; key %s)\n' % (LISTEN, UPSTREAM, 'required' if KEYFILE else 'not required')); sys.stderr.flush()
+    rc = child.wait()
+    os._exit(rc if rc >= 0 else 128 - rc)
+
+main()
+OLFRONTPY
+}
+ollama_shim_py() {
+  cat <<'OLSHIMPY'
+"""llmserver: runs 'ollama serve' in the sandbox's own network namespace, where nothing else can
+connect to it, and makes it reachable only through a Unix socket in a private folder (mode 700),
+which llmserver's front uses. Standard library only."""
+import os, signal, socket, subprocess, sys, threading
+
+SOCK, TARGET = sys.argv[1], sys.argv[2]
+argv = sys.argv[sys.argv.index('--') + 1:]
+host, _, port = TARGET.rpartition(':')
+
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    finally:
+        for s in (a, b):
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+def serve(lst):
+    while True:
+        try: c, _ = lst.accept()
+        except OSError: return
+        try: u = socket.create_connection((host, int(port)), timeout=10); u.settimeout(None)
+        except OSError: c.close(); continue
+        threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+        threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+
+try: os.unlink(SOCK)
+except FileNotFoundError: pass
+os.umask(0o077)
+lst = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); lst.bind(SOCK); lst.listen(64)
+child = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+def stop(sig, frame):
+    try: child.send_signal(sig)
+    except OSError: pass
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(s, stop)
+threading.Thread(target=serve, args=(lst,), daemon=True).start()
+rc = child.wait()
+try: os.unlink(SOCK)
+except OSError: pass
+os._exit(rc if rc >= 0 else 128 - rc)
+OLSHIMPY
 }
 
 # ---- processes ---------------------------------------------------------------
@@ -2429,6 +2614,7 @@ engine_of_pid() {  # pid -> llama|vllm|ollama when it is one of the servers we m
   ((${#a[@]})) || return 1
   if [[ ${a[0]##*/} =~ ^(python[0-9.]*|bash|sh|dash|env|uv)$ ]]; then
     if [[ ${a[1]-} == -m && ${a[2]-} == vllm.entrypoints.openai.api_server ]]; then echo vllm; return 0; fi
+    if [[ ${a[1]-} == -I && ${a[2]-} == */ollama-front.py ]]; then echo ollama; return 0; fi   # llmserver's front for Ollama
     i=1
   fi
   name=${a[i]-}; name=${name##*/}
@@ -2449,6 +2635,7 @@ engine_root() {  # pid -> "pid engine" for it or its nearest ancestor that is su
       local pp a0=""
       pp=$(proc_field "$p" 1) && { IFS= read -r -d '' a0 < "/proc/$pp/cmdline" || true; }
       [[ ${a0##*/} == bwrap ]] && p=$pp   # a sandboxed server: bubblewrap leads its process group
+      pp=$(proc_field "$p" 2) && [[ $pp != "$p" ]] && engine_of_pid "$pp" >/dev/null && p=$pp   # Ollama: the front leads it
       printf '%s %s\n' "$p" "$e"; return 0
     fi
     p=$(proc_field "$p" 1) || return 1
@@ -2524,6 +2711,35 @@ user_sets_key() {  # did the caller pass their own key flag to the engine?
   local t
   for t in "${USER_FLAGS[@]}"; do [[ $t == --api-key* ]] && return 0; done
   return 1
+}
+# Keys are split by role. config/api-key is the client key: you, your programs and Open WebUI use it
+# at the gateway. Each engine gets its own internal key, made fresh at every start and kept in
+# state/running/keys/PORT.key (mode 600, outside every sandbox). Only llmserver and the gateway read
+# those files. Code inside a model can read its own engine's key, which opens only that engine's
+# port; it never sees the client key, so it cannot use the gateway or reach the other models.
+new_key() {  # prefix -> a random key
+  local k
+  if have openssl; then k=$(openssl rand -hex 24)
+  else k=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); fi
+  printf '%s%s\n' "$1" "$k"
+}
+engine_key_file() { printf '%s/keys/%s.key\n' "$run_dir" "$1"; }   # port -> its engine key file
+engine_key() {  # port -> the key of the engine on that port; status 1 when it has none
+  local f; f=$(engine_key_file "$1")
+  [[ -s $f ]] && { tr -d '\n' < "$f"; echo; return 0; }
+  return 1
+}
+rec_key() {  # -> the key a client sends to the model in ST (its engine key; the shared key for
+  # models started by llmserver 2.8.6 or older, which still run with it); empty when it needs none
+  local k
+  if k=$(engine_key "${ST[PORT]-x}"); then printf '%s\n' "$k"; return 0; fi
+  [[ ${ST[ENGINE]-} != ollama && ${ST[MANAGED]-1} == 1 && -s $key_file && ${ST[KEYS]-} != engine ]] && cat -- "$key_file"
+  return 0
+}
+kcurl() {  # port curl-args...: lcurl with that engine's key, sent from a file descriptor (never in argv)
+  local k port=$1; shift
+  if k=$(engine_key "$port"); then lcurl -H "@"<(printf 'Authorization: Bearer %s\n' "$k") "$@"
+  else lcurl "$@"; fi
 }
 
 # ---- cache status and sizes --------------------------------------------------
@@ -2632,17 +2848,11 @@ print_menu() {  # fd
 run() { if ((dry)); then printf '+'; printf ' %q' "$@"; echo; else "$@"; fi; }
 
 OLLAMA_ADDR=""
-ollama_addr() {  # an Ollama server to pull through: attached, one of ours, or a throwaway one
-  local port i log f
+ollama_addr() {  # an Ollama server to pull through: the attached daemon, or a throwaway one
+  # (never a running model's server: its front refuses pulls, so only this path, after the checks, pulls)
+  local port i log
   if [[ -n ${CFG[OLLAMA_ATTACH]} ]]; then OLLAMA_ADDR=${CFG[OLLAMA_ATTACH]}; return 0; fi
   [[ -n $OLLAMA_ADDR ]] && return 0
-  running_scan
-  for f in "${R_FILES[@]}"; do
-    load_rec "$f" || continue
-    if [[ ${ST[ENGINE]} == ollama && ${ST[MANAGED]-1} == 1 ]]; then
-      OLLAMA_ADDR=$(hostport "$(connect_host "${ST[HOST]}")" "${ST[PORT]}"); return 0
-    fi
-  done
   for i in {1..50}; do port=$((20000 + RANDOM % 20000)); port_in_use "$port" || break; done
   mkdir -p "$logs_dir"; log=$logs_dir/ollama-pull.log
   OLLAMA_HOST=127.0.0.1:$port "$OLLAMA_BIN" serve > "$log" 2>&1 8>&- 9>&- &
@@ -5960,10 +6170,11 @@ draft_flags() {  # append the engine's speculative-decoding flags to AUTO_FLAGS
   done
   case $ENGINE in
     llama)
-      if ! llama_help_has -md || ! llama_help_has --draft-max; then
-        die "this llama.cpp build has no draft-model options (-md, --draft-max); update llama.cpp or drop the draft. Nothing was stopped"
+      t=--draft-max; llama_help_has --spec-draft-n-max && t=--spec-draft-n-max   # newer builds list the old name only to refuse it
+      if ! llama_help_has -md || ! llama_help_has "$t"; then
+        die "this llama.cpp build has no draft-model options (-md, --spec-draft-n-max); update llama.cpp or drop the draft. Nothing was stopped"
       fi
-      AUTO_FLAGS+=(-md "${D_PATH:-<checked ${D_MODEL%%@*} GGUF>}" --draft-max "$D_N") ;;
+      AUTO_FLAGS+=(-md "${D_PATH:-<checked ${D_MODEL%%@*} GGUF>}" "$t" "$D_N") ;;
     vllm)
       if [[ $D_SPEC == ngram ]]; then
         js="{\"method\":\"ngram\",\"num_speculative_tokens\":$D_N,\"prompt_lookup_max\":4}"
@@ -6139,7 +6350,7 @@ cmd_bench() {
   load_rec "$REC"
   e=${ST[ENGINE]} m=${ST[MODEL]} ctx=${ST[CTX]-} draft=${ST[DRAFT]-}
   base="http://$(hostport "$(connect_host "${ST[HOST]}")" "${ST[PORT]}")"
-  [[ -s $key_file ]] && key=$(<"$key_file")
+  key=$(rec_key)
   cmdline=""; [[ -n ${ST[PID]-} ]] && cmdline=$(tr '\0' ' ' 2>/dev/null < "/proc/${ST[PID]}/cmdline" || true)
   info "benchmarking ${ST[SPEC]}: $b_runs run(s) per prompt after a warm-up, $b_gen tokens generated per run"
   bench_series "$base" "$(model_id "$e" "$m")" "$key" 128
@@ -6574,7 +6785,7 @@ ollama_load() {  # host:port [log] -> OL_SIZE OL_VRAM (bytes) and OL_CTX of the 
   local ps t=""
   OL_SIZE=0 OL_VRAM=0 OL_CTX=0
   [[ -n ${2-} && -f $2 ]] && t=$(stat -c %Y -- "$2" 2>/dev/null)
-  ps=$(lcurl --max-time 3 "http://$1/api/ps" 2>/dev/null) || ps=""
+  ps=$(kcurl "${1##*:}" --max-time 3 "http://$1/api/ps" 2>/dev/null) || ps=""
   [[ -n $t ]] && touch -m -d "@$t" -- "$2" 2>/dev/null
   [[ -n $ps ]] || return 1
   ps=${ps//\": /\":}
@@ -6589,10 +6800,10 @@ server_ctx() {  # the context the running server in ST really has (0 when it doe
   base=$(hostport "$(connect_host "${ST[HOST]}")" "${ST[PORT]}")
   case ${ST[ENGINE]} in
     ollama) ollama_load "$base" && { echo "$OL_CTX"; return 0; } ;;
-    llama) out=$(lcurl --max-time 3 "http://$base/props" 2>/dev/null) || true
+    llama) out=$(kcurl "${ST[PORT]}" --max-time 3 "http://$base/props" 2>/dev/null) || true
            out=${out//\": /\":}
            [[ $out =~ \"n_ctx\":([0-9]+) ]] && { echo "${BASH_REMATCH[1]}"; return 0; } ;;
-    vllm) out=$(lcurl --max-time 3 "http://$base/v1/models" 2>/dev/null) || true
+    vllm) out=$(kcurl "${ST[PORT]}" --max-time 3 "http://$base/v1/models" 2>/dev/null) || true
           out=${out//\": /\":}
           [[ $out =~ \"max_model_len\":([0-9]+) ]] && { echo "${BASH_REMATCH[1]}"; return 0; } ;;
   esac
@@ -7036,6 +7247,7 @@ stop_rec() {  # record file [keep-snapshot]: stop that model and remove its reco
     note "stopped ${ST[SPEC]} in $((SECONDS - t0))s"
   fi
   STOPPED_REC+=("$(cat -- "$f")")
+  [[ -z ${2-} && ${ST[MANAGED]-1} == 1 ]] && rm -f -- "$(engine_key_file "${ST[PORT]}")"   # (a snapshot to restore keeps it)
   rec_remove "$f" "${ST[PID]-}"
 }
 restore_snapshot() {  # snapshot dir -> restart that model and record it again; status 1 if it failed
@@ -7099,7 +7311,7 @@ cmd_ps() {  # [--json]
     printf '%-44s %-6s %6s %8s %-7s %9s %8s %7s %7s  %s\n' "$shown" "${ST[ENGINE]}" "${ST[PORT]}" "${ST[PID]:-daemon}" \
       "$(gpu_names "$u")" "$(gb "$(usage_total "$u")")" "${ST[CTX]:-auto}" "$(dur $(($(date +%s) - ${ST[STARTED]:-0})))" "$(dur "$(rec_idle)")" "$h"
   done
-  echo "Idle = time since the server last wrote to its log. Clients: '$PROG env MODEL'. Memory: '$PROG capacity'."
+  echo "Idle = time since the server last wrote to its log. Clients: '$PROG env gateway' (one key for all), or '$PROG env MODEL'. Memory: '$PROG capacity'."
   ((PS_CPU)) && echo "N%-on-cpu: Ollama keeps that share of the model in system RAM (no room on the GPUs), which makes generation much slower; stop another model and restart this one."
   ps_services
 }
@@ -7160,22 +7372,30 @@ cmd_pin() {  # pin|unpin MODEL
     info "unpinned $spec"
   fi
 }
-cmd_env() {  # [MODEL]
+cmd_env() {  # [MODEL|gateway]
   local f
+  if [[ $sel == gateway ]]; then   # the one address and the one client key, for every model
+    svc_alive gateway || info "the gateway is not running; '$PROG gateway start' starts it"
+    echo "export OPENAI_BASE_URL='$(gateway_url)'"
+    if [[ -s $key_file && ${CFG[AUTH]} != none ]]; then echo "export OPENAI_API_KEY='$(<"$key_file")'"
+    else echo "export OPENAI_API_KEY='none'  # the gateway does not check a key for this computer"; fi
+    return 0
+  fi
   running_scan
   if [[ -n $sel ]]; then rec_select "$sel" || die "$R_ERR"; f=$REC
   elif ((${#R_FILES[@]} == 1)); then f=${R_FILES[0]}
   elif ((${#R_FILES[@]} == 0)); then die "no models are running"
   else
-    echo "# several models are running; each has its own base URL. '$PROG env MODEL' prints one."
+    echo "# several models are running; each has its own base URL and key. '$PROG env MODEL' prints one; '$PROG env gateway' gives one address and key for all."
     for f in "${R_FILES[@]}"; do load_rec "$f" && printf '# %-44s %s\n' "${ST[SPEC]}" "$(rec_url)"; done
     return 0
   fi
   load_rec "$f"
   echo "export LLMSERVER_MODEL='${ST[MODEL]}'"
   echo "export OPENAI_BASE_URL='$(rec_url)'"
-  if [[ ${ST[ENGINE]} != ollama && ${CFG[AUTH]} != none && -s $key_file ]] && { [[ ${CFG[AUTH]} == key ]] || ! is_loopback "${ST[HOST]}"; }; then
-    echo "export OPENAI_API_KEY='$(<"$key_file")'"
+  local k; k=$(rec_key)
+  if [[ -n $k ]]; then
+    echo "export OPENAI_API_KEY='$k'  # this model's own key: it opens only this port and changes when the model restarts; '$PROG env gateway' gives the one stable key"
   else
     echo "export OPENAI_API_KEY='none'  # this server does not check the key"
   fi
@@ -7644,7 +7864,7 @@ description: "Serve local LLMs with llmserver (llama.cpp, vLLM, Ollama), each mo
 
 - \`llmserver boot status\`: what starts again at boot, and the result of the last boot (\`~/.llmserver/boot.log\`).
 - \`llmserver ps --json\`: running models. For each: \`spec\`, \`url\`, \`port\`, \`gpus\`, \`vram_mib\`, \`state\`, \`commit\`, \`trust\`.
-- \`llmserver env MODEL\`: \`OPENAI_BASE_URL\` and \`OPENAI_API_KEY\` exports for a model. The key file is \`~/.llmserver/config/api-key\`; never print the key back to the user.
+- \`llmserver env gateway\`: \`OPENAI_BASE_URL\` and \`OPENAI_API_KEY\` exports for the gateway, with the one client key (\`~/.llmserver/config/api-key\`). \`llmserver env MODEL\`: the same for one model's own port, with that engine's own key, which changes at each restart. Never print a key back to the user.
 - \`llmserver check [MODEL] --json\`: hardware, and whether MODEL fits (\`rating\`: good, tight, offload, cpu, no, unknown).
 - \`llmserver capacity --json\`: free GPU memory and which menu models fit now.
 - \`llmserver list --json\`: the menu (\`entry\` numbers can be used as MODEL).
@@ -8029,7 +8249,7 @@ cmd_eval() {  # MODEL [--garak] [--probes LIST] [--json]
   else die "say which running model to test: '$PROG eval MODEL' (see '$PROG ps')"; fi
   load_rec "$REC"
   base="http://$(hostport "$(connect_host "${ST[HOST]}")" "${ST[PORT]}")"
-  [[ -s $key_file ]] && key=$(<"$key_file")
+  key=$(rec_key)
   rec=""; [[ -n ${ST[TRUST_RECORD]-} && -s $trust_rec_dir/${ST[TRUST_RECORD]} ]] && rec=$trust_rec_dir/${ST[TRUST_RECORD]}
   mkdir -p "$trust_dir/tmp"; res=$(mktemp "$trust_dir/tmp/eval.XXXXXX")
   ((json)) || info "probing ${ST[SPEC]} (prompt injection through a document, system prompt leak)"
@@ -8608,7 +8828,7 @@ doctor_components() {  # findings about LLMSERVER_HOME, the runtime and the mana
   if [[ -d $lhome ]]; then   # permissions: write access for others is removed in place; changed files are caught by checksum below
     other=$(find "$lhome" ! -type l ! -user "$(id -u)" -print -quit 2>/dev/null || true)
     [[ -z $other ]] || dfind problem home "$other (and maybe more in $lhome) is owned by $(stat -c %U -- "$other" 2>/dev/null || echo 'another user'), so llmserver cannot vouch for it; remove it, or run '$PROG uninstall' and install again"
-    local loose=(find "$lhome" ! -type l -user "$(id -u)" -perm /022 ! \( -type f -name '*.lock' -empty \))   # uv makes its empty lock files 666
+    local loose=(find "$lhome" ! -type l -user "$(id -u)" -perm /022 ! \( -type f -name '*.lock' -empty \) ! \( -type f -path "$hub/*" -name '*.refs' \))   # uv makes its empty lock files 666, and hf its link counts
     n=$("${loose[@]}" 2>/dev/null | wc -l)
     if ((n)); then
       first=$("${loose[@]}" -print -quit 2>/dev/null || true)
@@ -9031,7 +9251,7 @@ sandbox_plan() {  # engine -> SANDBOX_ARGV (empty when not sandboxed), SANDBOX_N
   fi
   if [[ $e == ollama ]]; then
     store=$(ollama_manifest x:y); store=${store%%/manifests/*}
-    mkdir -p "$store"; SANDBOX_ARGV+=(--bind "$store" "$store")
+    mkdir -p "$store"; SANDBOX_ARGV+=(--ro-bind "$store" "$store")   # read-only: pulls use llmserver's own temporary server
     S_ENV+=("OLLAMA_MODELS=$store")
   fi
   S_ENV+=("HF_HUB_CACHE=$hub" "XDG_CACHE_HOME=$HOME/.cache" "TRITON_CACHE_DIR=$HOME/.cache/triton" "CUDA_CACHE_PATH=$HOME/.cache/nv")
@@ -9115,32 +9335,61 @@ build_command() {  # ENGINE MODEL HOST PORT CTX EXTRA pass[] and the checked rec
   done
   return 0
 }
-SECRET_ENV=()
-apply_auth() {  # bind/auth policy; the key travels in the environment, never in argv
-  SECRET_ENV=()
+SECRET_ENV=() ENGINE_KEY=""
+apply_auth() {  # bind/auth policy; the engine's own key travels in the environment, never in argv
+  SECRET_ENV=() ENGINE_KEY=""
   ((ATTACHED)) && return 0
   local need_key=0
-  if [[ $ENGINE != ollama ]] && ! user_sets_key; then
+  if ! user_sets_key; then
     if [[ ${CFG[AUTH]} == key ]] || { [[ ${CFG[AUTH]} == auto ]] && ! is_loopback "$HOST"; }; then need_key=1; fi
   fi
-  if ! is_loopback "$HOST"; then
-    if [[ $ENGINE == ollama ]]; then
-      ((insecure || CFG[ALLOW_INSECURE] == 1)) || die "Ollama has no API-key support, so binding it to $HOST would leave it open to that network. Bind to 127.0.0.1, put an authenticating proxy in front, or accept the risk with --insecure (ALLOW_INSECURE=1)"
-      warn "Ollama is listening on $HOST without authentication"
-    elif ((!need_key)) && ! user_sets_key; then
-      ((insecure || CFG[ALLOW_INSECURE] == 1)) || die "refusing to serve on $HOST without authentication. Set AUTH=auto or AUTH=key (recommended), bind to 127.0.0.1, or accept the risk with --insecure (ALLOW_INSECURE=1)"
-      warn "serving on $HOST without authentication"
-    fi
+  if ! is_loopback "$HOST" && ((!need_key)) && ! user_sets_key; then
+    ((insecure || CFG[ALLOW_INSECURE] == 1)) || die "refusing to serve on $HOST without authentication. Set AUTH=auto or AUTH=key (recommended), bind to 127.0.0.1, or accept the risk with --insecure (ALLOW_INSECURE=1)"
+    warn "serving on $HOST without authentication"
   fi
   if ((need_key)); then
-    if ((dry)) && [[ ! -s $key_file ]]; then SECRET_ENV=("API_KEY=<generated on first real run>"); return 0; fi
-    ensure_key
+    # a key for this engine alone, new at every start: not the client key in $key_file
+    if ((dry)); then ENGINE_KEY="<a new engine key, made at the start>"; else ensure_key; ENGINE_KEY=$(new_key sk-llmserver-engine-); fi   # (ensure_key: the client key, for the gateway)
     case $ENGINE in
-      llama) SECRET_ENV=("LLAMA_API_KEY=$(<"$key_file")") ;;
-      vllm) SECRET_ENV=("VLLM_API_KEY=$(<"$key_file")") ;;
+      llama) SECRET_ENV=("LLAMA_API_KEY=$ENGINE_KEY") ;;
+      vllm) SECRET_ENV=("VLLM_API_KEY=$ENGINE_KEY") ;;
+      ollama) ;;   # Ollama has no keys: its front (ollama_front_py) checks this one, read from the key file
     esac
   fi
   return 0
+}
+OL_FRONT=() OL_SOCKDIR=""
+ollama_front_plan() {  # Ollama: S_ARGV runs behind the front; OL_FRONT is the front's command
+  local py rt=$lhome/runtime front shim spy i iport up kv env=()
+  OL_FRONT=() OL_SOCKDIR=""
+  [[ $ENGINE == ollama ]] && ((!ATTACHED)) || return 0
+  py=$(helper_python) || { ((dry)) && py=python3; } || die "Ollama runs behind llmserver's front, which needs llmserver's runtime: '$PROG install runtime'"
+  front=$rt/ollama-front.py shim=$rt/ollama-shim.py
+  if ((!dry)); then
+    mkdir -p "$rt"
+    (umask 022; ollama_front_py > "$front.tmp.$$" && mv -f -- "$front.tmp.$$" "$front" && ollama_shim_py > "$shim.tmp.$$" && mv -f -- "$shim.tmp.$$" "$shim")
+  fi
+  for kv in "${S_ENV[@]}"; do [[ $kv == OLLAMA_HOST=* ]] || env+=("$kv"); done
+  if [[ $SANDBOX_KIND == bwrap ]]; then
+    # its own network namespace (only a loopback of its own: no other program reaches it, and it
+    # reaches nothing), and a Unix socket in a folder only you can open
+    OL_SOCKDIR=$state_dir/sock/$PORT
+    spy=$(readlink -f -- "$py" 2>/dev/null || echo "$py")   # the interpreter itself: the helper's venv is not in the sandbox
+    unset 'SANDBOX_ARGV[-1]'   # the closing --
+    SANDBOX_ARGV+=(--unshare-net --bind "$OL_SOCKDIR" "$OL_SOCKDIR" --ro-bind "$shim" "$shim")
+    [[ $spy == "$lhome/python/"* ]] || SANDBOX_ARGV+=(--ro-bind "$(dirname -- "$(dirname -- "$spy")")" "$(dirname -- "$(dirname -- "$spy")")")
+    SANDBOX_ARGV+=(--)
+    S_ARGV=("$spy" -I "$shim" "$OL_SOCKDIR/ollama.sock" 127.0.0.1:11434 -- "${S_ARGV[@]}")
+    env+=("OLLAMA_HOST=127.0.0.1:11434")
+    up=unix:$OL_SOCKDIR/ollama.sock
+  else
+    for i in {1..50}; do iport=$((20000 + RANDOM % 20000)); port_in_use "$iport" || break; done
+    env+=("OLLAMA_HOST=127.0.0.1:$iport")
+    up=tcp:127.0.0.1:$iport
+    warn "without the sandbox, the Ollama daemon behind the front listens on 127.0.0.1:$iport, which other programs on this computer can reach without a key. The sandbox ('$PROG config set sandbox on', with bubblewrap) closes that"
+  fi
+  S_ENV=("${env[@]}" "OLF_LISTEN=$(hostport "$HOST" "$PORT")" "OLF_UPSTREAM=$up" "OLF_MODEL=$MODEL" "OLF_KEYFILE=$([[ -n $ENGINE_KEY ]] && engine_key_file "$PORT")")
+  OL_FRONT=("$py" -I "$front" --)
 }
 preflight_flags() {  # catch a mistyped llama.cpp flag before anything is stopped
   local help tok bad=()
@@ -9177,7 +9426,7 @@ start_server() {  # launch S_ARGV in the background, in its own session, so the 
     export LLMSERVER_SERVED_SPEC="$SPEC" LLMSERVER_SERVED_PORT="$PORT" LLMSERVER_SERVED_HOST="$HOST" LLMSERVER_SERVED_CTX="$CTX"
     exec 8>&- 9>&-
     trap - EXIT
-    exec "${launcher[@]}" "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}" >> "$S_LOG" 2>&1 < /dev/null
+    exec "${launcher[@]}" "${OL_FRONT[@]}" "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}" >> "$S_LOG" 2>&1 < /dev/null
   ) &
   S_PID=$!
 }
@@ -9197,7 +9446,7 @@ wait_ready() {  # 0 healthy, 1 the process died, 2 timed out, 3 someone else ans
     info "loading $MODEL into Ollama"
     ollama_preload "$(hostport "$(connect_host "$HOST")" "$PORT")" "$MODEL" || return 1
   fi
-  if ((${#SECRET_ENV[@]})); then
+  if [[ -n $ENGINE_KEY ]]; then
     # do not assume the engine honoured the key: an empty request without it must be refused
     code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 10 -X POST \
       -H 'Content-Type: application/json' -d '{}' "$base/v1/chat/completions" 2>/dev/null || true)
@@ -9332,7 +9581,7 @@ run_setup() {
   echo >&2; echo "Security (the defaults are sandbox on, security strict, auth key; '$PROG config set' changes them):" >&2
   printf '  %-17s %s\n' "sandbox ${CFG[SANDBOX]}" "$([[ ${CFG[SANDBOX]} == off ]] && echo 'engines run with your full user rights' || echo 'engines and Open WebUI run in bubblewrap: read-only system, empty home, no other disks, no llmserver keys')" \
     "security $lvl" "$([[ $lvl == strict ]] && echo "every model is checked, then needs '$PROG trust approve MODEL' before its first download" || echo 'models that pass the checks download and start without an approval')" \
-    "auth $auth" "$(case $auth in key) echo "every client needs the API key, also on this computer ('$PROG env MODEL' prints it)" ;; auto) echo 'clients on the network need the API key; this computer does not' ;; *) echo 'no API key' ;; esac)" >&2
+    "auth $auth" "$(case $auth in key) echo "every client needs the API key, also on this computer ('$PROG env gateway' prints it)" ;; auto) echo 'clients on the network need the API key; this computer does not' ;; *) echo 'no API key' ;; esac)" >&2
   if [[ -n $(yara_rules) ]]; then
     printf '  %-17s %s\n' "yara rules" "$(yara_rules)$(have yara && echo ': run on downloaded code and text' || echo ": yara is not installed, so they do not run ($(pkg_hint yara))")" >&2
   elif [[ $(setting LLMSERVER_YARA_RULES "$YARA_DEFAULT") != off ]]; then
@@ -9950,7 +10199,7 @@ cmd_chat() {  # [MODEL] [PROMPT...]: talk to a running model (offers to start it
   fi
   load_rec "$REC"
   base="http://$(hostport "$(connect_host "${ST[HOST]}")" "${ST[PORT]}")"
-  [[ ${ST[ENGINE]} != ollama && -s $key_file ]] && key=$(<"$key_file")
+  key=$(rec_key)
   mkdir -p "$state_dir"
   log_write info "chat: ${ST[SPEC]}"
   if ((have_prompt)); then chatpy "$base" "$(model_id "${ST[ENGINE]}" "${ST[MODEL]}")" "$key" "$opt_system" "$state_dir/chat_history" "${ST[SPEC]}" "$prompt"
@@ -10033,9 +10282,15 @@ START_LOCK = threading.Lock()                     # one start at a time
 STARTED, LAST = {}, {}                            # spec -> time the gateway started it; name -> last request
 COUNT, IN_FLIGHT = {}, [0]
 
-def key():
+def key():   # the client key: what clients send to the gateway (never sent to an engine)
     try: return open(KEYFILE).read().strip()
     except OSError: return ''
+
+def engine_key(st):   # the engine's own key, which only llmserver and the gateway can read
+    try: return open(os.path.join(RUN, 'keys', st['PORT'] + '.key')).read().strip()
+    except OSError: pass
+    # a model started by llmserver 2.8.6 or older still runs with the shared key
+    return key() if st.get('KEYS') != 'engine' and st.get('ENGINE') != 'ollama' else ''
 
 def model_id(engine, model):   # the name clients use (as llmserver's model_id)
     if model.startswith('/'):
@@ -10063,7 +10318,7 @@ def backends():
         mid = model_id(st.get('ENGINE', ''), st.get('MODEL', ''))
         name = mid if mid not in out else '%s:%s' % (st.get('ENGINE'), mid)
         out[name] = {'host': host.strip('[]'), 'port': int(st['PORT']), 'model': mid, 'spec': st.get('SPEC', ''), 'engine': st.get('ENGINE', ''),
-                     'role': st.get('ROLE', '')}
+                     'role': st.get('ROLE', ''), 'key': engine_key(st)}
     return out
 
 def menu():   # name -> spec: the checked menu models that the gateway may start (written by llmserver)
@@ -10197,8 +10452,7 @@ class H(BaseHTTPRequestHandler):
         be = b[want]; body['model'] = be['model']; LAST[want] = time.time()
         data = json.dumps(body).encode()
         h = {'Content-Type': 'application/json', 'Accept': self.headers.get('Accept', '*/*')}
-        k = key()
-        if k: h['Authorization'] = 'Bearer ' + k
+        if be['key']: h['Authorization'] = 'Bearer ' + be['key']
         with LOCK: IN_FLIGHT[0] += 1
         try:
             try:
@@ -10900,7 +11154,7 @@ cmd_key() {
   local f n=0 old
   case $sub in
     show)
-      if [[ -s $key_file ]]; then old=$(<"$key_file"); echo "API key: ${old:0:17}…(hidden) in $key_file"; echo "'$PROG env MODEL' prints it as OPENAI_API_KEY for a client."
+      if [[ -s $key_file ]]; then old=$(<"$key_file"); echo "API key: ${old:0:17}…(hidden) in $key_file"; echo "This is the client key, for the gateway: '$PROG env gateway' prints it as OPENAI_API_KEY. Each model also has its own engine key, made at its start, which opens only its port."
       else echo "no API key yet: one is made when a model is bound to the network (LLMSERVER_AUTH=auto), or always with LLMSERVER_AUTH=key; '$PROG key new' makes one now"; fi ;;
     new)
       if [[ -s $key_file ]] && ((!yes)); then
@@ -10913,11 +11167,11 @@ cmd_key() {
       running_scan
       for f in "${R_FILES[@]}"; do
         load_rec "$f" || continue
-        [[ ${ST[ENGINE]} != ollama ]] || continue
-        ((n++)) || info "these models still use the old key until they restart:"
+        [[ ${ST[ENGINE]} != ollama && ${ST[KEYS]-} != engine ]] || continue   # (models with their own engine key never had it)
+        ((n++)) || info "these models, started by an older llmserver, still use the old key until they restart:"
         info "  ${ST[SPEC]} (port ${ST[PORT]}): '$PROG ${ST[SPEC]} --restart'"
       done
-      info "clients get the new key with '$PROG env MODEL'"
+      info "clients get the new key with '$PROG env gateway' (the engines' own keys are not changed by this)"
       svc_alive gateway && info "the gateway reads the new key at once"
       svc_alive webui && [[ ${CFG[AUTH]} == key ]] && info "Open WebUI uses the gateway with the key: type '$PROG webui restart'" ;;
   esac
@@ -10931,7 +11185,8 @@ as_unit() {  # spec -> the instance name of llmserver@.service
   else printf 'llmserver@%s.service\n' "$(printf '%s' "$1" | sed -e 's/\\/\\x5c/g' -e 's/-/\\x2d/g' -e 's#/#-#g' -e 's/:/\\x3a/g' -e 's/@/\\x40/g')"; fi
 }
 as_template() {  # write llmserver@.service (it starts the model given as the instance name)
-  local self="$BASH $SELF" d; d=$(as_dir)
+  local self="$BASH $SELF" d envl=""; d=$(as_dir)
+  [[ ${LLMSERVER_HOME-} ]] && envl="Environment=LLMSERVER_HOME=$lhome"$'\n'   # its own line ($(...) would drop the newline)
   mkdir -p "$d"
   cat > "$d/llmserver@.service.tmp.$$" <<UNIT
 # made by '$PROG autostart'; '$PROG autostart off' and '$PROG uninstall' remove it
@@ -10942,7 +11197,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-$( [[ ${LLMSERVER_HOME-} ]] && printf 'Environment=LLMSERVER_HOME=%s\n' "$lhome" )ExecStart=$self %I --foreground --evict
+${envl}ExecStart=$self %I --foreground --evict
 ExecStop=$self stop %I
 Restart=on-failure
 RestartSec=10
@@ -10954,7 +11209,8 @@ UNIT
   mv -f -- "$d/llmserver@.service.tmp.$$" "$d/llmserver@.service"
 }
 as_webui() {  # on|off: Open WebUI (and its gateway) at login, as a systemd user service
-  local d f self="$BASH $SELF"; d=$(as_dir); f=$d/llmserver-webui.service
+  local d f self="$BASH $SELF" envl=""; d=$(as_dir); f=$d/llmserver-webui.service
+  [[ ${LLMSERVER_HOME-} ]] && envl="Environment=LLMSERVER_HOME=$lhome"$'\n'
   if [[ $1 == on ]]; then
     webui_installed || die "Open WebUI is not installed; '$PROG install webui' first"
     mkdir -p "$d"
@@ -10968,7 +11224,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-$( [[ ${LLMSERVER_HOME-} ]] && printf 'Environment=LLMSERVER_HOME=%s\n' "$lhome" )ExecStart=$self webui start
+${envl}ExecStart=$self webui start
 ExecStop=$self webui stop
 TimeoutStartSec=$(( CFG[READY_TIMEOUT] + 60 ))
 
@@ -11046,7 +11302,8 @@ boot_snapshot() {  # rewrite the boot set from what runs now
     load_rec "$f" || continue
     [[ -n ${ST[BY]-} || ${ST[ROLE]-} == rerank ]] && continue
     rows+=("${ST[STARTED]:-0}"$'\t'"model"$'\t'"${ST[SPEC]}"$'\t'"${ST[CTX]-}"$'\t'"${ST[DRAFT]-}")
-    for u in ${ST[MEAS]//,/ } ${ST[EST]//,/ }; do g=${u%%:*}; [[ $g =~ ^[0-9]+$ ]] && ((g > gmax)) && gmax=$g; done
+    u=${ST[MEAS]-},${ST[EST]-}   # a model that is still starting has neither yet
+    for u in ${u//,/ }; do g=${u%%:*}; [[ $g =~ ^[0-9]+$ ]] && ((g > gmax)) && gmax=$g; done
   done
   tmp=$boot_set_file.tmp.$$
   { printf '# what llmserver ran on %s; %s boot start starts it again\n' "$(date '+%F %T %Z')" "$PROG"
@@ -11392,6 +11649,8 @@ cmd_config() {  # list | get NAME | set NAME VALUE | unset NAME | edit [tuning]
       if [[ $CK == LLMSERVER_*_VERSION ]]; then
         n=${CK#LLMSERVER_}; n=${n%_VERSION}; n=${n,,}; [[ $n == webui_terminal ]] && n=terminal
         info "  '$PROG upgrade $n' installs it$([[ $n == webui || $n == terminal ]] && echo ", then '$PROG webui restart'" || echo "; running models keep their build until they restart")"
+      elif [[ $CK == LLMSERVER_GATEWAY_* ]] && svc_alive webui && [[ ${ST[GATEWAY_STARTED]:-1} != 1 ]]; then   # 'webui restart' leaves a gateway you started running
+        info "  the gateway is running: '$PROG webui stop', '$PROG gateway stop', then '$PROG webui start' applies the change"
       elif [[ $CK == LLMSERVER_WEBUI_* || $CK == LLMSERVER_GATEWAY_* ]] && svc_alive webui; then info "  Open WebUI is running: '$PROG webui restart' applies the change"; fi
       return 0 ;;
     unset)
@@ -11768,7 +12027,10 @@ prepare_command() {  # from F_* and PLACE_IDX: context, offload, splitting, GPU 
     elif [[ $vend != mixed && ${#v[@]} -eq ${#PLACE_IDX[@]} ]]; then
       # absolute numbers, a subset of any mask llmserver inherited, so the model stays inside it
       case $vend:$ENGINE in
-        nvidia:*) VIS_ENV=(CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${v[*]}")") ;;
+        nvidia:*) VIS_ENV=(CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${v[*]}")")
+          # Ollama also finds GPUs through Vulkan, which ignores CUDA_VISIBLE_DEVICES: without this it can load
+          # the model on a GPU that llmserver did not choose
+          [[ $ENGINE == ollama ]] && VIS_ENV+=(OLLAMA_VULKAN=0 GGML_VK_VISIBLE_DEVICES=-1) ;;
         amd:*)
           if [[ $ENGINE == ollama || $INH_ROCR != __unset__ || $INH_HIP != __unset__ ]]; then
             VIS_ENV=("ROCR_VISIBLE_DEVICES=$(IFS=,; echo "${v[*]}")"); VIS_UNSET=(HIP_VISIBLE_DEVICES)
@@ -11790,6 +12052,7 @@ prepare_command() {  # from F_* and PLACE_IDX: context, offload, splitting, GPU 
   engine_secrets
   remote_code_needs_sandbox
   apply_auth
+  ollama_front_plan
   preflight_flags
 }
 # Engines serve checked files offline: they need no Hugging Face token, and a model's code (or a
@@ -11841,7 +12104,7 @@ if ((dry)); then
   for kv in "${S_ENV[@]}" "${SECRET_ENV[@]}"; do
     case $kv in *API_KEY=*) printf ' %s' "${kv%%=*}=<redacted>" ;; *) printf ' %q' "$kv" ;; esac
   done
-  printf ' %q' "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}"; echo
+  printf ' %q' "${OL_FRONT[@]}" "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}"; echo
   exit 0
 fi
 
@@ -11894,6 +12157,9 @@ fail_start() {  # message: undo and exit
   trap '' INT TERM HUP
   warn "$1"
   if ((!ATTACHED)) && [[ -n $S_PID ]]; then stop_pid "$S_PID" 1 || true; rec_remove "$run_dir/$id.state" "$S_PID"; fi
+  if [[ -n ${kf-} ]]; then   # the engine key of a model a rollback restarts on this port is its old one
+    if [[ -n ${KF_OLD-} ]]; then (umask 077; printf '%s\n' "$KF_OLD" > "$kf"); else rm -f -- "$kf"; fi
+  fi
   rollback
   die "$SPEC was not started${STOPPED_SNAP:+; the models stopped for it were restarted}"
 }
@@ -11920,14 +12186,19 @@ else
   if [[ -f $S_LOG ]] && (($(stat -c %s -- "$S_LOG") > 50 * 1048576)); then mv -f -- "$S_LOG" "$S_LOG.1"; fi
   printf '\n==== %s: started by %s (run %s) ====\n' "$(date '+%F %T')" "$PROG" "$RUN_ID" >> "$S_LOG"
   info "starting $SPEC on port $PORT"
-  note "command: $(printf '%q ' "${S_ENV[@]}" "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}")"
+  note "command: $(printf '%q ' "${S_ENV[@]}" "${OL_FRONT[@]}" "${S_PREFIX[@]}" "${SANDBOX_ARGV[@]}" "${S_ARGV[@]}")"
   [[ -n $SANDBOX_NOTE ]] && info "$SANDBOX_NOTE"
   t0=$SECONDS
+  # this engine's own key: only llmserver and the gateway read the file (it is outside every sandbox)
+  kf=$(engine_key_file "$PORT"); KF_OLD=""; [[ -s $kf ]] && KF_OLD=$(<"$kf")   # a restart on this port: kept for a rollback
+  if [[ -n $ENGINE_KEY ]]; then (umask 077; mkdir -p "${kf%/*}" && printf '%s\n' "$ENGINE_KEY" > "$kf.tmp.$$" && mv -f -- "$kf.tmp.$$" "$kf") || die "could not write $kf"
+  else rm -f -- "$kf"; fi
+  [[ -n $OL_SOCKDIR ]] && { (umask 077; mkdir -p "$OL_SOCKDIR"); chmod 700 "$OL_SOCKDIR" "${OL_SOCKDIR%/*}"; }
   start_server
   # recorded at once, so a crash from here on leaves a record (and the port taken)
   rec_write "$run_dir/$id.state" "ENGINE=$ENGINE" "MODEL=$MODEL" "SPEC=$SPEC" "HOST=$HOST" "PORT=$PORT" "PID=$S_PID" \
     "STARTTIME=$(pid_starttime "$S_PID" || true)" "MANAGED=1" "LOG=$S_LOG" "STARTED=$(date +%s)" "CTX=$CTX" "STATE=starting" "RUN=$RUN_ID" "OWNER=$$" \
-    "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BY=${_LLMSERVER_SERVICE-}" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
+    "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "KEYS=engine" "BY=${_LLMSERVER_SERVICE-}" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
   ports_set "$SPEC" "$PORT"
   wait_ready && rc=0 || rc=$?
   case $rc in
@@ -11958,7 +12229,7 @@ fi
 rec_write "$run_dir/$id.state" "ENGINE=$ENGINE" "MODEL=$MODEL" "SPEC=$SPEC" "HOST=$HOST" "PORT=$PORT" "PID=$S_PID" \
   "STARTTIME=$([[ -n $S_PID ]] && pid_starttime "$S_PID" || true)" "MANAGED=$( ((ATTACHED)) && echo 0 || echo 1)" "LOG=$S_LOG" \
   "STARTED=$(date +%s)" "CTX=$CTX" "DRAFT=${D_SPEC:+$D_SPEC x$D_N}" "TUNE=${TUNE_ENV[*]}" "EST=$est" "MEAS=$meas" "RUN=$RUN_ID" "STATE=ready" \
-  "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "BY=${_LLMSERVER_SERVICE-}" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
+  "COMMIT=$T_COMMIT" "TRUST=$T_STATUS" "TRUST_RECORD=${T_REC##*/}" "SANDBOX=${SANDBOX_KIND}" "ROLE=$(model_role)" "KEYS=engine" "BY=${_LLMSERVER_SERVICE-}" "BUILD=$( ((ATTACHED)) || engine_build "$ENGINE")"
 ((ATTACHED)) || ports_set "$SPEC" "$PORT"
 trap - INT TERM HUP
 for d in "${STOPPED_SNAP[@]}"; do rm -rf -- "$d"; done   # the start succeeded: nothing to roll back
@@ -11977,7 +12248,7 @@ note "running: $SPEC port=$PORT pid=${S_PID:-daemon} gpus=${PLACE_IDX[*]:-none} 
 running_scan; info "${#R_FILES[@]} model(s) running; '$PROG ps' lists them, '$PROG capacity' shows the room left"
 [[ -n ${_LLMSERVER_SERVICE-} ]] || gateway_menu_refresh   # a new menu model, or a new check record
 boot_snapshot
-if ((${#SECRET_ENV[@]})); then info "clients need the API key in $key_file; '$PROG env $SPEC' prints ready-made exports"; fi
+if [[ -n $ENGINE_KEY ]]; then info "this model has its own key, new at every start; clients use the gateway with the one key in $key_file ('$PROG env gateway'), or this port with '$PROG env $SPEC'"; fi
 if ((foreground)) && [[ -n $S_PID ]]; then
   # stay attached: show the server's output and stop it on Ctrl-C
   trap 'info "stopping $SPEC"; stop_pid "$S_PID" 1 || true; rec_remove "$run_dir/$id.state" "$S_PID"; exit 0' INT TERM HUP

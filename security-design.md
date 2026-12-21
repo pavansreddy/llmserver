@@ -67,9 +67,9 @@ An administrator can enforce the level for every user with `LLMSERVER_SECURITY_F
 - **The content checks are patterns.** They catch the published techniques, not every possible one. Read code before approving it (`trust show MODEL --code`).
 - **Without bubblewrap,** nothing starts at the defaults. With `sandbox off` set on purpose, an engine runs with your user rights and can read all of `~/.llmserver`.
 - **No scan finds a backdoored or poisoned model.** `llmserver eval` probes for prompt injection and secret leaks, as information only.
-- **The engine has its own API key in its environment,** so model code can read that key. It opens only that model.
+- **The engine has its own engine key in its environment,** so model code can read that key. Since 2.8.7 it is not the client key: it is made fresh at each start and opens only that model's port, so model code can't use the gateway, reach the other models or make the gateway start models.
 - **A person or program with your user rights** can change files and records. llmserver is not a defence against a compromised account.
-- **The Ollama library publishes no scan results** (M-REGISTRY), and **Ollama cannot check an API key,** so `auth key` does not cover an Ollama port on `127.0.0.1`. The gateway in front of it does need the key.
+- **The Ollama library publishes no scan results** (M-REGISTRY). **Ollama cannot check an API key itself;** since 2.8.7 llmserver's front checks it (see [Keys by role and the Ollama front](#keys-by-role-and-the-ollama-front-287)). An attached daemon (`OLLAMA_ATTACH`) has no front, and the temporary `ollama serve` of a pull listens on `127.0.0.1` while the pull runs.
 - **First-install locks** (Python packages) are trust on first use.
 
 ## Releases and implementation notes
@@ -158,7 +158,7 @@ The trigger was JFrog's report of 24 November 2026 on an ARTEX-driven campaign (
   - It unsets every `LLMSERVER_*` setting from `llmserver.env`.
   - It unsets every name in `llmserver.env` that matches `SECRET_NAME_RE` (`(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?)(_|$)|API_?KEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY`), unless `LLMSERVER_ENGINE_SECRETS` lists it. `HF_*`/`HUGGING*` names are never let through.
   - It sets `HF_TOKEN_PATH=/dev/null` and `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`.
-  - The engine's own API key is exported afterwards (`SECRET_ENV`).
+  - The engine's own engine key is exported afterwards (`SECRET_ENV`; for Ollama the front reads it from its key file instead).
   - 2.8.3 already removed the two common Hugging Face token names, but only inside the sandbox.
 - **M-NO-SANDBOX:** `remote_code_needs_sandbox` runs after `sandbox_plan`. For vLLM with an approved record (`T_RCOK`) or `--trust-remote-code` in the flags, and no bubblewrap sandbox: `strict` refuses (exit 3); `standard` refuses unless `--accept-risk M-NO-SANDBOX` is on that command line, so starts from the gateway, `autostart` and boot are refused. `doctor` warns when approved remote-code records exist and the sandbox is off or broken.
 - **`strict` needs the sandbox for every engine:** with `SANDBOX=auto` and no working bubblewrap, `sandbox_plan` stops (it used to warn). A malformed GGUF that exploits a parser bug would otherwise reach `~/.llmserver`. `SANDBOX=off` stays an explicit choice.
@@ -384,7 +384,7 @@ Principle kept: one script, no Docker, no sudo; every download pinned and checke
 - **What the sandbox gives the engine:**
   - a read-only `/`, with `/dev` kept for the GPUs, and a private `/tmp`;
   - an empty home (tmpfs), with a private writable cache per engine at `~/.local/state/llmserver/sandbox/ENGINE`;
-  - read-only binds of llmserver's home and the HF cache, and a writable bind of the Ollama store;
+  - read-only binds of llmserver's home and the HF cache, and a read-only bind of the Ollama store (writable before 2.8.7; pulls now use llmserver's own temporary server);
   - an engine from PATH: its folder (a venv: the whole venv), but never the home or a parent of it;
   - no HF token, because engines serve offline;
   - no `--new-session`: stopping a model signals its process group, and engines have no controlling terminal anyway;
@@ -765,3 +765,26 @@ Each release updates `document.md` (ASD-STE100):
 7. Air-gapped export and import are included (1.9).
 8. Bundle signatures with `ssh-keygen -Y`, required under `strict` when importing.
 9. Behaviour testing later, optional.
+
+## Keys by role and the Ollama front (2.8.7)
+
+**Problem.** Up to 2.8.6, one key (`config/api-key`) was given to every engine, the gateway and Open WebUI. Code running inside one model could read it from its environment, then call the gateway, every other model, and (with `GATEWAY_AUTOLOAD=on`) start models through the gateway. Ollama had no authentication at all: any local process could pull an unchecked model past the trust gate, or delete models, through a running `ollama serve`.
+
+**Keys by role.**
+
+- **Client key:** `config/api-key`, unchanged. Clients, Open WebUI and `env gateway` use it. The gateway accepts only this key and never forwards it.
+- **Engine key:** `apply_auth` makes a new random key (`sk-llmserver-engine-…`) at every start, under the same conditions as before (`AUTH=key`, or `auto` off loopback). It is written to `state/running/keys/PORT.key` (mode 600, folder 700) before the engine starts, and given only to that engine (`LLAMA_API_KEY` / `VLLM_API_KEY`), or read from the file by the Ollama front. `state/` is under the llmserver home, which is a tmpfs in every sandbox.
+- **Readers:** the gateway reads the engine key of each backend from the key file and forwards with it. `rec_key` (for `env`, `chat`, `bench`, `eval`) and `kcurl` (Ollama load, ps, unload; llama.cpp `/props`, vLLM `/v1/models`) do the same. `kcurl` sends the header from a file descriptor, so the key is never in a command line.
+- **Lifecycle:** a stop removes the file. A failed start puts the previous key of the port back, so a model a rollback restarts keeps working. Records carry `KEYS=engine`. A model started by 2.8.6 or older has no key file and no marker, so the readers fall back to the client key for it until it restarts.
+- **Admin actions** (start, stop, pull, delete, trust) are CLI-only. The gateway has no admin routes; autoload starts only checked menu models, and only for a request the gateway accepts: with `AUTH=key` (the default) that needs the client key, which model code no longer has.
+
+**The Ollama front.**
+
+- `ollama_front_plan` runs `ollama serve` behind `ollama-front.py` (stdlib Python on llmserver's runtime, outside the sandbox). The front leads the process group, listens on the model's `HOST:PORT`, and starts the sandbox as its child. Stops, adoption (`LLMSERVER_SERVED_*` markers), snapshots and rollback see the front as the server; `engine_of_pid` recognises it.
+- **Routes:** open without a key: `GET /`, `HEAD /`, `GET /api/version` (health). With the engine key: `GET /api/tags`, `/api/ps`, `/v1/models[/…]`; `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/show`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`. Everything else is 403, logged without content. A request naming another model than the server's own is 404, so a running server can't load an unchecked model from the shared store. Chunked request bodies are refused (411), bodies over 64 MB too (413).
+- **In the sandbox:** bubblewrap also gets `--unshare-net`. `ollama-shim.py` (bound read-only, run on the runtime's own interpreter) starts `ollama serve` on `127.0.0.1:11434` inside that namespace and relays a Unix socket, `state/sock/PORT/ollama.sock` (folder 700, socket 600), to it. Nothing outside the namespace can reach the daemon over TCP, and the daemon can't reach the network.
+- **Without the sandbox:** the daemon listens on a random `127.0.0.1` port behind the front, and llmserver warns that local programs can reach it.
+- **Pulls:** `ollama_addr` no longer reuses a running server (its front refuses pulls). Pulls go through a temporary `ollama serve` that llmserver starts after the trust checks and stops after the pull; the post-pull check compares the store with the manifest.
+
+**Tested** (CPU, bubblewrap 0.9): llama.cpp with a tiny GGUF and a fake Ollama binary with a fake registry, through the real start path. The engine accepted only its engine key (client key 401); the gateway accepted only the client key (engine key 401) and forwarded to both engines; the client key was in no engine's environment; restarts made a new engine key that the gateway picked up; `key new` needed no restart. The Ollama front refused pull, delete, create and blobs (403) also with the key, refused requests without the key (401) and requests for another model (404). Port 11434 was not reachable from the host, and the socket folder was mode 700. `ps`, `env`, `chat`, `eval`, `stop` and `doctor` worked. Not tested here: a real Ollama binary, GPUs.
+

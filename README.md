@@ -2,7 +2,7 @@
 
 **Run local LLMs on Linux with one command. Every download is checked, every engine is sandboxed, and each model gets its own OpenAI-compatible endpoint.**
 
-![version](https://img.shields.io/badge/version-2.8.6-blue) ![platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20ARM64-lightgrey) ![license](https://img.shields.io/badge/license-Apache--2.0-green)
+![version](https://img.shields.io/badge/version-2.8.7-blue) ![platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20ARM64-lightgrey) ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
 llmserver is a single bash script. It installs and runs **llama.cpp**, **vLLM** and **Ollama** for you. Before a model starts, llmserver:
 
@@ -26,32 +26,43 @@ Its design rules:
 
 > The full operator manual is [`document.md`](document.md). This README is the short version.
 
+## Security highlights
+
+- **Every download is checked.** Engines and Python packages are pinned by SHA-256. Each model is resolved to an exact commit, checked against Hugging Face's scans, read for malicious code and templates, and hashed again after the download. In `strict` mode (the default) you approve it before its first start.
+- **Every engine runs in a sandbox.** It gets a read-only system, an empty home, no other disks, only the GPU devices, its own processes and a clean environment. It never sees your tokens, cloud keys, `~/.llmserver` or your files.
+- **Keys are split by role (new in 2.8.7).** You use one **client key** for the gateway. Each engine gets its **own internal key**, made fresh at every start, which only llmserver and the gateway can read. Code inside a model can therefore reach only its own port: never the gateway, never the other models, and it can't start models through the gateway.
+- **Ollama is never exposed directly (new in 2.8.7).** Ollama has no keys, so llmserver runs each Ollama server behind a small proxy of its own, the front. It checks the key and passes on only inference requests for that one model. It refuses `pull`, `push`, `create`, `copy`, `delete` and blob uploads. Inside the sandbox the daemon runs in its own network namespace, reachable only through a private Unix socket. Models are pulled only by llmserver, after the trust checks.
+- **Secure defaults.** `sandbox on`, `security strict` and `auth key` come without any `config set`. `llmserver doctor` reports anything weaker, with the command that restores it.
+
+For you, the workflow stays the same: one key and one address (`eval "$(llmserver env gateway)"`). See [Security](#security) for the details and the [limits](#limits).
+
 ---
 
 ## Contents
 
-1. [Quick start](#quick-start)
-2. [Web chat for your team (Open WebUI)](#web-chat-for-your-team-open-webui)
+1. [Security highlights](#security-highlights)
+2. [Quick start](#quick-start)
+3. [Web chat for your team (Open WebUI)](#web-chat-for-your-team-open-webui)
    - [A terminal for the models](#a-terminal-for-the-models-on-by-default)
-3. [One address for all models (gateway)](#one-address-for-all-models-gateway)
-4. [Everyday commands](#everyday-commands)
-5. [Manage models](#manage-models)
-6. [Several models on your GPUs](#several-models-on-your-gpus)
-7. [Share models on the network](#share-models-on-the-network)
-8. [Documents and web search in the chat](#documents-and-web-search-in-the-chat)
-9. [Speed: benchmark and speculative decoding](#speed-benchmark-and-speculative-decoding)
-10. [Security](#security)
-11. [Computers without internet](#computers-without-internet)
-12. [Automation, scripts and AI agents](#automation-scripts-and-ai-agents)
+4. [One address for all models (gateway)](#one-address-for-all-models-gateway)
+5. [Everyday commands](#everyday-commands)
+6. [Manage models](#manage-models)
+7. [Several models on your GPUs](#several-models-on-your-gpus)
+8. [Share models on the network](#share-models-on-the-network)
+9. [Documents and web search in the chat](#documents-and-web-search-in-the-chat)
+10. [Speed: benchmark and speculative decoding](#speed-benchmark-and-speculative-decoding)
+11. [Security](#security)
+12. [Computers without internet](#computers-without-internet)
+13. [Automation, scripts and AI agents](#automation-scripts-and-ai-agents)
     - [Start at boot](#start-at-boot)
-13. [Engines: install, upgrade, roll back](#engines-install-upgrade-roll-back)
+14. [Engines: install, upgrade, roll back](#engines-install-upgrade-roll-back)
     - [Choose versions](#choose-versions)
-14. [Settings](#settings)
-15. [Back up, restore and move](#back-up-restore-and-move)
-16. [Troubleshooting](#troubleshooting)
-17. [Uninstall](#uninstall)
-18. [Reference](#reference)
-19. [License](#license)
+15. [Settings](#settings)
+16. [Back up, restore and move](#back-up-restore-and-move)
+17. [Troubleshooting](#troubleshooting)
+18. [Uninstall](#uninstall)
+19. [Reference](#reference)
+20. [License](#license)
 
 ---
 
@@ -76,12 +87,12 @@ You do not need Python. llmserver installs its own.
 Download `llmserver` and `SHA256SUMS` for a release tag, check, and install:
 
 ```bash
-V=2.8.6                                                   # the release you want (see the Releases page)
+V=2.8.7                                                   # the release you want (see the Releases page)
 curl -fsSLO "https://raw.githubusercontent.com/pavansreddy/llmserver/$V/llmserver"
 curl -fsSLO "https://raw.githubusercontent.com/pavansreddy/llmserver/$V/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS                  # must show: llmserver: OK
 chmod +x llmserver && mkdir -p ~/.local/bin && mv llmserver ~/.local/bin/
-llmserver --version                                       # llmserver 2.8.6
+llmserver --version                                       # llmserver 2.8.7
 ```
 
 These URLs read the files committed at the release tag, so they work whether or not the release has files attached. When a release does list `llmserver` and `SHA256SUMS` under *Assets*, downloading those is the same thing.
@@ -102,7 +113,7 @@ Since 2.8.5, a new installation uses these settings without any `config set`:
 |---|---|---|
 | `sandbox` | `on` | Engines, Open WebUI, SearXNG and Open Terminal run only in the bubblewrap sandbox. No sandbox, no start |
 | `security` | `strict` | Each model is checked, then needs `llmserver trust approve MODEL` before its first download. Unknowns are refused |
-| `auth` | `key` | Every client needs the API key, also on this computer |
+| `auth` | `key` | Every client needs a key, also on this computer: the client key at the gateway, and each engine's own key at its port (Ollama too, through its front) |
 | `yara_rules` | `/etc/llmserver/yara` | YARA rules in that folder run on downloaded code and text. An empty or missing folder is skipped |
 
 `llmserver doctor` reports each setting that is weaker than its default, with the command that restores it.
@@ -122,14 +133,15 @@ llmserver ps                                        # running models, ports, sta
 
 ```bash
 llmserver chat                               # chat in the terminal
-eval "$(llmserver env 1)"                    # sets OPENAI_BASE_URL, OPENAI_API_KEY, LLMSERVER_MODEL
+llmserver gateway start                      # one address for every model
+eval "$(llmserver env gateway)"              # sets OPENAI_BASE_URL and OPENAI_API_KEY (the client key)
 curl -s "$OPENAI_BASE_URL/chat/completions" \
   -H "Authorization: Bearer $OPENAI_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"'"$LLMSERVER_MODEL"'","messages":[{"role":"user","content":"hello"}]}'
+  -d '{"model":"MODEL-ID","messages":[{"role":"user","content":"hello"}]}'   # an id from /v1/models
 llmserver stop 1                             # stop it
 ```
 
-Any OpenAI-compatible client works with `http://HOST:PORT/v1`.
+Any OpenAI-compatible client works with the gateway, or with one model's own `http://HOST:PORT/v1`. `eval "$(llmserver env 1)"` gives that model's port and its own engine key. That key opens only that port, and it changes every time the model restarts, so the gateway is the better choice for programs.
 
 ### Which engine?
 
@@ -217,7 +229,8 @@ The gateway starts only models that already passed the security checks on this c
 
 | Topic | Details |
 |---|---|
-| Network | `llmserver config set gateway_host 0.0.0.0`. Clients on the network must send the API key |
+| Network | `llmserver config set gateway_host 0.0.0.0`. Clients on the network must send the client key |
+| Keys | Clients send the client key (`config/api-key`, `llmserver env gateway`). The gateway forwards each request with that engine's own key, so a model never sees the client key |
 | Limits | 64 requests at once (more get 503). A client that sends nothing for 60 s is disconnected |
 | Monitoring | `curl -s http://127.0.0.1:8000/metrics` (Prometheus): requests, in flight, models running, models started by the gateway |
 | Log | `~/.llmserver/logs/gateway.log`: one line per request, never the message text |
@@ -380,16 +393,17 @@ If a new model fails to start, llmserver restarts the models it stopped, on the 
 ```bash
 llmserver config set host 0.0.0.0
 llmserver MODEL --restart
-llmserver env MODEL           # clients need OPENAI_API_KEY
+llmserver gateway start       # with gateway_host 0.0.0.0: one address and key for every model
+llmserver env gateway         # clients need OPENAI_API_KEY (the client key)
 ```
 
 Then open the ports in your firewall.
 
 | Topic | Details |
 |---|---|
-| API key | Required for every client (`auth key`, the default). `llmserver key show` shows where it is. `llmserver key new` replaces it; restart the models afterwards |
+| API key | Required for every client (`auth key`, the default). `llmserver key show` shows where the client key is. `llmserver key new` replaces it, and the gateway uses the new one at once. The engines keep their own keys |
 | Shared computer | `llmserver config set auth key`: every client needs the key, also on `127.0.0.1`. `doctor` warns when other accounts can log in |
-| Ollama | Cannot check a key, so llmserver keeps it off the network (`allow_insecure 1` overrides this; use it only on a trusted network) |
+| Ollama | Ollama can't check a key, but llmserver's front for it can: an Ollama model on the network needs its key like any other, and model management is refused there. An attached Ollama daemon (`ollama_attach`) is yours and is not protected by llmserver |
 | Encryption | The key does not encrypt traffic. On untrusted networks, put a TLS proxy in front |
 
 ---
@@ -478,6 +492,25 @@ Each finding names the file and line. The checks look for known tricks, so read 
 
 At each start, llmserver compares each file's size and modification time with the record. If only the time changed, it hashes the file again.
 
+### Keys and access to the models
+
+llmserver splits the key by role, so that a model that runs bad code can't use it to reach anything else:
+
+| Key | Who has it | What it opens |
+|---|---|---|
+| **Client key** (`~/.llmserver/config/api-key`) | You, your programs, Open WebUI | The gateway, and through it every model. `llmserver env gateway` prints it, `llmserver key new` replaces it |
+| **Engine key** (one per running model) | That engine, plus llmserver and the gateway, which read it from `state/running/keys/PORT.key` (mode 600, outside every sandbox) | Only that model's own port. A new one is made at every start |
+
+Code inside a model can read its own engine's key, because it is in that engine's environment. That key opens only the port the code already runs behind. It never sees the client key, so it can't call the gateway, reach the other models, or make the gateway start models (`gateway_autoload`). Starting, stopping, pulling and deleting models are commands of the `llmserver` CLI only. Neither the gateway nor the engines offer them.
+
+**Ollama.** Ollama has no API keys, and any client of `ollama serve` can pull, create, copy or delete models. So llmserver never exposes `ollama serve`:
+
+- **A front on the model's port.** It checks the engine key and passes on only inference routes: `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/show`, `/api/tags`, `/api/ps` and `/v1/*`. It refuses `/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete` and `/api/blobs` with 403. It also refuses a request that names another model from the store, so each server serves only the model that passed the checks.
+- **A private daemon.** In the sandbox, `ollama serve` runs in its own network namespace, which only has its own loopback. The front reaches it through a Unix socket in `state/sock/PORT/`, a folder only you can open. No other program on this computer can connect to it, and the daemon can't reach the network.
+- **Pulls go through llmserver.** `llmserver` runs the trust checks first, then pulls through a temporary `ollama serve` of its own. It then checks the pulled files against the manifest.
+
+Without the sandbox (`sandbox off`), the daemon listens on a random port on `127.0.0.1` behind the front. llmserver warns that other programs on this computer can reach that port.
+
 ### Security levels
 
 | | `standard` | `strict` (default) |
@@ -546,7 +579,7 @@ The checks cannot find:
 - a brand-new attack;
 - harmful plain-language text in a skill.
 
-The content checks find known tricks, not every one. The Ollama library publishes no scan results. The sandbox does not block the network: model code could still reach `huggingface.co`, though it no longer gets a token to write there. An engine can read its own API key. Anyone with your user rights can change files and records. A model in the terminal can reach the services on `127.0.0.1`; with `auth key` (the default) it needs the key for your models, but Ollama cannot check a key. Versions you choose yourself were not tested with this llmserver.
+The content checks find known tricks, not every one. The Ollama library publishes no scan results. The sandbox does not block the network for llama.cpp and vLLM: model code could still reach `huggingface.co`, though it no longer gets a token to write there. An engine can read its own engine key, which opens only its own port. Without the sandbox, model code runs with your user rights and can read `~/.llmserver`, the client key included. Anyone with your user rights can change files and records. A model in the terminal can reach the services on `127.0.0.1`; with `auth key` (the default) it needs a key for each of them, Ollama included. While llmserver pulls an Ollama model, its temporary `ollama serve` listens on a random port on `127.0.0.1` for the length of the pull. An attached Ollama daemon (`ollama_attach`) has no front. Versions you choose yourself were not tested with this llmserver.
 
 ---
 
